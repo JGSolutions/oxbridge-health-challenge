@@ -6,26 +6,31 @@ INSERT INTO actors (identity_subject, display_name)
 VALUES
     ('demo:office:submitter', 'Demo Office Submitter'),
     ('demo:reviewer:physician', 'Demo Physician Reviewer'),
-    ('demo:reviewer:nurse', 'Demo Nurse Reviewer')
+    ('demo:reviewer:nurse', 'Demo Nurse Reviewer'),
+    ('demo:member:alex', 'Alex Example'),
+    ('demo:member:casey', 'Casey Sample')
 ON CONFLICT (identity_subject) DO UPDATE
 SET display_name = EXCLUDED.display_name;
 
-INSERT INTO practices (name, organization_npi)
+INSERT INTO practices (name, organization_npi, time_zone)
 VALUES
-    ('Demo Northeast Practice', '1111111112'),
-    ('Demo Pacific Practice', '2222222228')
+    ('Demo Northeast Practice', '1111111112', 'America/New_York'),
+    ('Demo Pacific Practice', '2222222228', 'Pacific/Honolulu')
 ON CONFLICT (organization_npi) DO UPDATE
-SET name = EXCLUDED.name;
+SET name = EXCLUDED.name,
+    time_zone = EXCLUDED.time_zone;
 
-INSERT INTO members (member_number, first_name, last_name, date_of_birth)
+-- DEMO-M-003 has no portal login: a patient record does not need one.
+INSERT INTO members (member_number, first_name, last_name, date_of_birth, actor_id)
 VALUES
-    ('DEMO-M-001', 'Alex', 'Example', DATE '1990-01-15'),
-    ('DEMO-M-002', 'Casey', 'Sample', DATE '1985-06-20'),
-    ('DEMO-M-003', 'Jordan', 'Demo', DATE '2001-11-03')
+    ('DEMO-M-001', 'Alex', 'Example', DATE '1990-01-15', (SELECT id FROM actors WHERE identity_subject = 'demo:member:alex')),
+    ('DEMO-M-002', 'Casey', 'Sample', DATE '1985-06-20', (SELECT id FROM actors WHERE identity_subject = 'demo:member:casey')),
+    ('DEMO-M-003', 'Jordan', 'Demo', DATE '2001-11-03', NULL)
 ON CONFLICT (member_number) DO UPDATE
 SET first_name = EXCLUDED.first_name,
     last_name = EXCLUDED.last_name,
-    date_of_birth = EXCLUDED.date_of_birth;
+    date_of_birth = EXCLUDED.date_of_birth,
+    actor_id = EXCLUDED.actor_id;
 
 INSERT INTO providers (actor_id, national_provider_id, first_name, last_name)
 VALUES
@@ -83,6 +88,8 @@ ON CONFLICT (member_id, coverage_plan_id, effective_from) DO UPDATE
 SET coverage_number = EXCLUDED.coverage_number,
     effective_to = EXCLUDED.effective_to;
 
+-- The seeded physician is also a treating provider for DEMO-M-001, which is the
+-- conflict-of-interest test case: same actor, reviewer profile, care relationship.
 INSERT INTO member_provider_relationships (member_id, provider_id, effective_from)
 VALUES
     (

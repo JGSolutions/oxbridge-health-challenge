@@ -6,6 +6,9 @@ to, and nothing else. Replace it with signature-verified identity tokens before
 this service handles real member data.
 """
 
+from uuid import UUID
+
+import psycopg
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
@@ -49,3 +52,18 @@ def get_demo_identity(
         )
 
     return DemoIdentity(subject=subject, role=role)
+
+
+def registered_actor_id(connection: psycopg.Connection, identity: DemoIdentity) -> UUID:
+    """Map the caller's identity subject to its actor record."""
+    row = connection.execute(
+        "SELECT id FROM actors WHERE identity_subject = %s",
+        (identity.subject,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Caller is not registered",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return row[0]

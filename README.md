@@ -19,6 +19,8 @@ Start the API on your machine only:
 ```
 
 - `POST http://127.0.0.1:8000/authorization-requests` — submit a prior-authorization request for an eligible member
+- `GET http://127.0.0.1:8000/authorization-requests` — list the requests your practices have submitted, newest first, each with its procedure lines
+- `GET http://127.0.0.1:8000/members/me/requests` — as a member, list your own requests and whether each procedure was approved, denied, or is still pending
 - `http://127.0.0.1:8000/docs` — interactive OpenAPI docs
 
 For this challenge, the API accepts an unsigned demo bearer token in the format `<identity_subject>|<role>`, for example `demo:office:submitter|provider_office`. This is only a local testing stub, not authentication suitable for a real or production service; replace it with signature-verified identity tokens before deployment.
@@ -64,21 +66,28 @@ Service dates are judged on the **practice's** calendar day, not the server's (`
 
 ## Database schema
 
-On a fresh database, apply the migrations in order:
+The schema is three files, applied in order to an empty database:
 
 ```sh
-psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/001_create_users.sql
-psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/002_create_prior_authorization_schema.sql
-psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/003_create_reviewers.sql
-psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/004_seed_demo_data.sql
-psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/005_drop_legacy_users.sql
-psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/006_grant_submission_api_privileges.sql
-psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/007_add_practice_time_zone.sql
+psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/001_schema.sql
+psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/002_seed_demo_data.sql
+psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/003_grant_app_privileges.sql
 ```
 
-The prior-authorization schema separates actors from members, practices, clinicians, and reviewers. It includes coverage and care relationships, authorization requests and procedure lines, review assignment history, request-level and procedure-level decisions, audit events, and submission-attempt metadata. `004_seed_demo_data.sql` adds repeatable, synthetic local data for three members, two practices, two providers, two reviewers, coverage, practice memberships, and patient–practice/provider links. The seeded physician is also a reviewer and treats `DEMO-M-001`, providing a conflict-of-interest test case. These records are not real patient or provider data.
+To rebuild from scratch:
 
-The original `001_create_users.sql` is retained as migration history; `005_drop_legacy_users.sql` removes that starter table. The generic `users` API and table are no longer part of the project.
+```sh
+psql -d postgres -c "DROP DATABASE IF EXISTS health_approval WITH (FORCE);"
+createdb health_approval
+```
+
+- `001_schema.sql` — the whole current schema: actors and the member/practice/provider/reviewer records they point at, coverage and care relationships, authorization requests and procedure lines, review assignment history, request-level and procedure-level decisions, audit events, submission-attempt metadata, constraints and indexes.
+- `002_seed_demo_data.sql` — repeatable, synthetic local data for three members, two practices with their time zones, two providers, two reviewers, coverage, practice memberships, patient portal logins, and patient–practice/provider links. The seeded physician is also a reviewer and treats `DEMO-M-001`, the conflict-of-interest test case. These records are not real patient or provider data.
+- `003_grant_app_privileges.sql` — least-privilege grants for the runtime role.
+
+The schema separates *actors* (logins, one per identity subject) from the people they represent: a member's portal login is `members.actor_id`, a clinician's is `providers.actor_id`, a reviewer's is `reviewers.actor_id`, and office staff act through `practice_memberships`. One person can hold several of these at once — the seeded physician is both a treating provider and a reviewer.
+
+An earlier append-only history (`001`–`009`) was consolidated into these three once the edits had settled: it began with a starter `users` table that a later migration dropped, and carried four successive alterations to the same tables. The consolidated files are the current shape, not a replay of the edits; the database they build was verified identical to the one the old migrations produced.
 
 Schema assumptions to confirm with UM:
 

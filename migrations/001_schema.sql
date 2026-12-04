@@ -1,6 +1,19 @@
--- Prior authorization domain schema.
--- Apply after 001_create_users.sql; this migration is intended to run once.
+-- Prior-authorization schema, consolidated to the current shape.
+--
+-- This replaces the original append-only history (001-009), which carried a
+-- starter users table that was dropped two migrations later. Re-run against an
+-- empty database to build everything the service uses.
+--
+-- Identity is separate from the people it represents: an actor is a login, and
+-- members, providers, reviewers and practice staff point at one.
 BEGIN;
+
+-- Practices are nationwide, so a practice carries the zone its calendar day is
+-- judged in (see migration 007 history and app/provider_office.py).
+CREATE FUNCTION is_valid_time_zone(candidate TEXT) RETURNS BOOLEAN
+LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = candidate);
+$$;
 
 CREATE TABLE actors (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -15,7 +28,10 @@ CREATE TABLE members (
     first_name TEXT NOT NULL,
     last_name TEXT NOT NULL,
     date_of_birth DATE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- The patient's own portal login, if they have one. A member is a valid
+    -- patient without a login.
+    actor_id UUID UNIQUE REFERENCES actors(id)
 );
 
 CREATE TABLE practices (
@@ -23,8 +39,10 @@ CREATE TABLE practices (
     name TEXT NOT NULL,
     organization_npi CHAR(10) UNIQUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    time_zone TEXT NOT NULL DEFAULT 'America/New_York',
     CONSTRAINT practices_organization_npi_format_check
-        CHECK (organization_npi IS NULL OR organization_npi ~ '^[0-9]{10}$')
+        CHECK (organization_npi IS NULL OR organization_npi ~ '^[0-9]{10}$'),
+    CONSTRAINT practices_time_zone_valid_check CHECK (is_valid_time_zone(time_zone))
 );
 
 -- An actor may submit on behalf of one or more practices.
@@ -67,6 +85,7 @@ CREATE TABLE providers (
         CHECK (national_provider_id ~ '^[0-9]{10}$')
 );
 
+-- Who treats whom. Reviewers must not decide requests for their own patients.
 CREATE TABLE member_provider_relationships (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     member_id UUID NOT NULL REFERENCES members(id),
@@ -101,6 +120,14 @@ CREATE TABLE member_coverages (
         UNIQUE (member_id, coverage_plan_id, effective_from)
 );
 
+-- Register reviewer profiles so assignments and decisions can target them.
+CREATE TABLE reviewers (
+    actor_id UUID PRIMARY KEY REFERENCES actors(id),
+    specialty TEXT NOT NULL CHECK (length(trim(specialty)) > 0),
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE authorization_requests (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     member_id UUID NOT NULL REFERENCES members(id),
@@ -116,14 +143,19 @@ CREATE TABLE authorization_requests (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- line_number keeps the office's submission order stable for reviewers and for
+-- member/office listings.
 CREATE TABLE request_procedures (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     authorization_request_id UUID NOT NULL REFERENCES authorization_requests(id) ON DELETE CASCADE,
+    line_number INTEGER NOT NULL,
     code_system TEXT NOT NULL CHECK (code_system IN ('CPT', 'HCPCS')),
     procedure_code TEXT NOT NULL CHECK (length(trim(procedure_code)) > 0),
     units INTEGER NOT NULL CHECK (units BETWEEN 1 AND 30),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT request_procedures_id_request_unique UNIQUE (id, authorization_request_id)
+    CONSTRAINT request_procedures_id_request_unique UNIQUE (id, authorization_request_id),
+    CONSTRAINT request_procedures_line_number_positive_check CHECK (line_number >= 1),
+    CONSTRAINT request_procedures_line_number_unique UNIQUE (authorization_request_id, line_number)
 );
 
 -- Assignment rows are retained after release/reassignment for history.
@@ -136,14 +168,10 @@ CREATE TABLE review_assignments (
     released_at TIMESTAMPTZ,
     release_reason TEXT,
     CONSTRAINT review_assignments_release_check
-        CHECK (released_at IS NULL OR released_at >= assigned_at)
+        CHECK (released_at IS NULL OR released_at >= assigned_at),
+    CONSTRAINT review_assignments_reviewer_profile_fk
+        FOREIGN KEY (reviewer_actor_id) REFERENCES reviewers(actor_id)
 );
-CREATE UNIQUE INDEX review_assignments_one_active_per_request
-    ON review_assignments (authorization_request_id)
-    WHERE released_at IS NULL;
-CREATE INDEX review_assignments_reviewer_active_idx
-    ON review_assignments (reviewer_actor_id, assigned_at)
-    WHERE released_at IS NULL;
 
 -- One final request-level submission, attributed to a reviewer.
 CREATE TABLE decisions (
@@ -151,7 +179,9 @@ CREATE TABLE decisions (
     authorization_request_id UUID NOT NULL UNIQUE REFERENCES authorization_requests(id),
     reviewer_actor_id UUID NOT NULL REFERENCES actors(id),
     submitted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT decisions_id_request_unique UNIQUE (id, authorization_request_id)
+    CONSTRAINT decisions_id_request_unique UNIQUE (id, authorization_request_id),
+    CONSTRAINT decisions_reviewer_profile_fk
+        FOREIGN KEY (reviewer_actor_id) REFERENCES reviewers(actor_id)
 );
 
 CREATE TABLE procedure_decisions (
@@ -203,6 +233,12 @@ CREATE TABLE submission_attempts (
     )
 );
 
+CREATE UNIQUE INDEX review_assignments_one_active_per_request
+    ON review_assignments (authorization_request_id)
+    WHERE released_at IS NULL;
+CREATE INDEX review_assignments_reviewer_active_idx
+    ON review_assignments (reviewer_actor_id, assigned_at)
+    WHERE released_at IS NULL;
 CREATE INDEX member_practice_links_lookup_idx
     ON member_practice_links (member_id, practice_id, effective_from, effective_to);
 CREATE INDEX member_provider_relationships_lookup_idx

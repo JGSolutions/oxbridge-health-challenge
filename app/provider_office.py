@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from psycopg.types.json import Jsonb
 
-from app.auth import DemoIdentity, get_demo_identity
+from app.auth import DemoIdentity, get_demo_identity, registered_actor_id
 from app.config import DATABASE_DSN
 from app.errors import FIELD_HINTS, GENERAL_REJECTION_MESSAGE, api_error, rejection
 
@@ -101,6 +101,19 @@ class AuthorizationRequestResponse(BaseModel):
     submitted_at: datetime
     service_date: date
     diagnosis_code: str
+    procedures: list[ProcedureResponse]
+
+
+class SubmittedRequestSummary(BaseModel):
+    """One row of an office's submitted-request history."""
+
+    id: UUID
+    status: str
+    submitted_at: datetime
+    service_date: date
+    diagnosis_code: str
+    member_number: str
+    practice_id: UUID
     procedures: list[ProcedureResponse]
 
 
@@ -344,21 +357,23 @@ def _persist_request(
     )
 
     procedure_responses = []
-    for procedure in request.procedures:
+    for line_number, procedure in enumerate(request.procedures, start=1):
         procedure_id = _require_row(
             connection.execute(
                 """
                 INSERT INTO request_procedures (
                     authorization_request_id,
+                    line_number,
                     code_system,
                     procedure_code,
                     units
                 )
-                VALUES (%s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s)
                 RETURNING id
                 """,
                 (
                     request_id,
+                    line_number,
                     procedure.code_system,
                     procedure.procedure_code,
                     procedure.units,
@@ -435,17 +450,7 @@ def submit_authorization_request(
 
     try:
         with psycopg.connect(DATABASE_DSN, connect_timeout=2) as connection:
-            actor_row = connection.execute(
-                "SELECT id FROM actors WHERE identity_subject = %s",
-                (identity.subject,),
-            ).fetchone()
-            if actor_row is None:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Caller is not registered",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            actor_id = actor_row[0]
+            actor_id = registered_actor_id(connection, identity)
 
             practice_row = connection.execute(
                 "SELECT time_zone FROM practices WHERE id = %s",
@@ -540,6 +545,102 @@ def submit_authorization_request(
             return _persist_request(
                 connection, request, actor_id=actor_id, member_id=member_id
             )
+    except psycopg.OperationalError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable",
+        ) from exc
+
+
+# Only the caller's own, currently active practices; a practice they once worked
+# for should not keep exposing its patients' requests.
+SUBMITTED_REQUESTS_QUERY = """
+    SELECT
+        ar.id,
+        ar.status,
+        ar.submitted_at,
+        ar.service_date,
+        ar.diagnosis_code,
+        m.member_number,
+        ar.practice_id,
+        rp.id,
+        rp.code_system,
+        rp.procedure_code,
+        rp.units
+    FROM authorization_requests ar
+    JOIN members m ON m.id = ar.member_id
+    LEFT JOIN request_procedures rp ON rp.authorization_request_id = ar.id
+    WHERE ar.practice_id IN (
+        SELECT practice_id
+        FROM practice_memberships
+        WHERE actor_id = %s
+          AND membership_role IN ('submitter', 'practice_admin')
+          AND active_from <= CURRENT_DATE
+          AND (active_to IS NULL OR active_to >= CURRENT_DATE)
+    )
+    ORDER BY ar.submitted_at DESC, ar.id, rp.line_number
+"""
+
+
+def _submitted_request_summaries(
+    connection: psycopg.Connection, actor_id: UUID
+) -> list[SubmittedRequestSummary]:
+    """Collapse the request X procedure join into one summary per request."""
+    summaries: dict[UUID, SubmittedRequestSummary] = {}
+    for (
+        request_id,
+        request_status,
+        submitted_at,
+        service_date,
+        diagnosis_code,
+        member_number,
+        practice_id,
+        procedure_id,
+        code_system,
+        procedure_code,
+        units,
+    ) in connection.execute(SUBMITTED_REQUESTS_QUERY, (actor_id,)).fetchall():
+        summary = summaries.get(request_id)
+        if summary is None:
+            summary = SubmittedRequestSummary(
+                id=request_id,
+                status=request_status,
+                submitted_at=submitted_at,
+                service_date=service_date,
+                diagnosis_code=diagnosis_code,
+                member_number=member_number,
+                practice_id=practice_id,
+                procedures=[],
+            )
+            summaries[request_id] = summary
+        if procedure_id is not None:
+            summary.procedures.append(
+                ProcedureResponse(
+                    id=procedure_id,
+                    code_system=code_system,
+                    procedure_code=procedure_code,
+                    units=units,
+                )
+            )
+
+    return list(summaries.values())
+
+
+@router.get("/authorization-requests", response_model=list[SubmittedRequestSummary])
+def list_submitted_requests(
+    identity: DemoIdentity = Depends(get_demo_identity),
+) -> list[SubmittedRequestSummary]:
+    """List the requests the caller's practices have submitted, newest first."""
+    if identity.role != "provider_office":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only provider-office callers may list their authorization requests",
+        )
+
+    try:
+        with psycopg.connect(DATABASE_DSN, connect_timeout=2) as connection:
+            actor_id = registered_actor_id(connection, identity)
+            return _submitted_request_summaries(connection, actor_id)
     except psycopg.OperationalError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

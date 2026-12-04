@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.errors import validation_detail
+from app.members import router as member_router
 from app.provider_office import _record_rejected_submission
 from app.provider_office import router as provider_office_router
 
@@ -23,6 +24,7 @@ app = FastAPI(
 )
 
 app.include_router(provider_office_router)
+app.include_router(member_router)
 
 
 @app.exception_handler(RequestValidationError)
