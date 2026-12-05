@@ -14,12 +14,17 @@ from pydantic import (
 
 from app.auth import Identity, get_identity
 from app.db import connect
-from app.domain import notifications, review
+from app.domain import access, notifications, review
 
 router = APIRouter(prefix="/reviewer", tags=["reviewer"])
 
 
 class QueueItem(BaseModel):
+    """Response models read ``review.RequestDetail`` and its siblings directly,
+    so a field added to the domain record arrives here without a re-mapping."""
+
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     office_id: int
     patient_id: int
@@ -29,12 +34,16 @@ class QueueItem(BaseModel):
 
 
 class ClaimedProcedure(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     code: str
     units: int
 
 
 class ClaimedRequest(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     office_id: int
     patient_id: int
@@ -84,6 +93,8 @@ class DecisionInput(BaseModel):
 
 
 class DecidedProcedure(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     code: str
     units: int
@@ -93,6 +104,8 @@ class DecidedProcedure(BaseModel):
 
 
 class DecidedRequest(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     office_id: int
     patient_id: int
@@ -105,59 +118,36 @@ class DecidedRequest(BaseModel):
     procedures: list[DecidedProcedure]
 
 
-def _reviewer_context(
-    connection: psycopg.Connection, identity: Identity
-) -> tuple[int, str]:
-    """Resolve the caller's user row and reviewer profile in one place."""
-    user_row = connection.execute(
-        """
-        SELECT id, identity_subject, role_name
-        FROM users
-        WHERE identity_subject = %s OR id::text = %s
-        """,
-        (identity.subject, identity.subject),
-    ).fetchone()
-    if user_row is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Caller is not registered",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+def _reviewer_caller(
+    connection: psycopg.Connection, identity: Identity, denied: str
+) -> tuple[access.Caller, int]:
+    """Resolve the caller and the reviewer profile they decide as.
 
-    user_id, user_subject, role_name = user_row
-    if role_name != identity.role:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Caller does not hold this role",
-        )
-
-    reviewer_id = review.reviewer_id_for_user(connection, user_id=user_id)
-    return reviewer_id, user_subject
+    Every reviewer endpoint needs both, and the pair must come from one lookup
+    so a surface cannot act as a reviewer it is not linked to.
+    """
+    caller = access.require_caller(
+        connection, identity, role="reviewer", denied=denied
+    )
+    reviewer_id = review.reviewer_id_for_user(connection, user_id=caller.user_id)
+    return caller, reviewer_id
 
 
 @router.get("/queue", response_model=list[QueueItem])
 def list_queue(identity: Identity = Depends(get_identity)) -> list[QueueItem]:
     """List new requests this reviewer may pick up, oldest first."""
-    if identity.role != "reviewer":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only reviewer callers may list the review queue",
-        )
-
     try:
         with connect() as connection:
-            reviewer_id, _ = _reviewer_context(connection, identity)
-            rows = review.queue_for_reviewer(connection, reviewer_id=reviewer_id)
+            _, reviewer_id = _reviewer_caller(
+                connection,
+                identity,
+                "Only reviewer callers may list the review queue",
+            )
             return [
-                QueueItem(
-                    id=row[0],
-                    office_id=row[1],
-                    patient_id=row[2],
-                    diagnosis_code=row[3],
-                    service_date=row[4],
-                    submitted_at=row[5],
+                QueueItem.model_validate(entry)
+                for entry in review.queue_for_reviewer(
+                    connection, reviewer_id=reviewer_id
                 )
-                for row in rows
             ]
     except psycopg.OperationalError as exc:
         raise HTTPException(
@@ -172,36 +162,20 @@ def claim_request(
     identity: Identity = Depends(get_identity),
 ) -> ClaimedRequest:
     """Pick up one request for this reviewer; it stays assigned until decided."""
-    if identity.role != "reviewer":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only reviewer callers may pick up requests",
-        )
-
     try:
         with connect() as connection:
-            reviewer_id, actor = _reviewer_context(connection, identity)
-            request_row, procedure_rows = review.claim_request(
+            caller, reviewer_id = _reviewer_caller(
+                connection,
+                identity,
+                "Only reviewer callers may pick up requests",
+            )
+            detail = review.claim_request(
                 connection,
                 reviewer_id=reviewer_id,
-                actor=actor,
+                actor=caller.subject,
                 request_id=request_id,
             )
-            return ClaimedRequest(
-                id=request_row[0],
-                office_id=request_row[1],
-                patient_id=request_row[2],
-                status=request_row[3],
-                diagnosis_code=request_row[4],
-                service_date=request_row[5],
-                clinical_note=request_row[6],
-                submitted_at=request_row[7],
-                assigned_reviewer_id=request_row[8],
-                procedures=[
-                    ClaimedProcedure(id=p[0], code=p[1], units=p[2])
-                    for p in procedure_rows
-                ],
-            )
+            return ClaimedRequest.model_validate(detail)
     except psycopg.OperationalError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -221,19 +195,17 @@ def decide_request(
     The submitting office is told through its webhook after the response; the
     decision itself is already committed by then and never depends on it.
     """
-    if identity.role != "reviewer":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only reviewer callers may decide requests",
-        )
-
     try:
         with connect() as connection:
-            reviewer_id, actor = _reviewer_context(connection, identity)
-            request_row, procedure_rows = review.decide_request(
+            caller, reviewer_id = _reviewer_caller(
+                connection,
+                identity,
+                "Only reviewer callers may decide requests",
+            )
+            detail = review.decide_request(
                 connection,
                 reviewer_id=reviewer_id,
-                actor=actor,
+                actor=caller.subject,
                 request_id=request_id,
                 decisions=[
                     (item.procedure_id, item.decision, item.reason)
@@ -244,30 +216,9 @@ def decide_request(
         # submitting office even if its webhook is slow or down.
         background_tasks.add_task(
             notifications.notify_office,
-            notifications.decision_event(request_row, procedure_rows),
+            notifications.decision_event(detail),
         )
-        return DecidedRequest(
-            id=request_row[0],
-            office_id=request_row[1],
-            patient_id=request_row[2],
-            status=request_row[3],
-            diagnosis_code=request_row[4],
-            service_date=request_row[5],
-            clinical_note=request_row[6],
-            submitted_at=request_row[7],
-            assigned_reviewer_id=request_row[8],
-            procedures=[
-                DecidedProcedure(
-                    id=p[0],
-                    code=p[1],
-                    units=p[2],
-                    decision=p[3],
-                    denial_reason=p[4],
-                    decided_at=p[5],
-                )
-                for p in procedure_rows
-            ],
-        )
+        return DecidedRequest.model_validate(detail)
     except psycopg.OperationalError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

@@ -19,7 +19,7 @@ from pydantic import (
 
 from app.auth import Identity, get_identity
 from app.db import connect
-from app.domain import validation
+from app.domain import access, validation
 from app.domain.audit import record_rejected_submission, record_submitted_request
 
 router = APIRouter(tags=["authorization requests"])
@@ -115,39 +115,18 @@ def submit_request(
     identity: Identity = Depends(get_identity),
 ) -> SubmissionResponse:
     """Submit a prior-authorization request for a patient linked to the caller's office."""
-    if identity.role != "provider":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only provider-office callers may submit requests",
-        )
-
     try:
         with connect() as connection:
-            user_row = connection.execute(
-                """
-                SELECT id, identity_subject, role_name
-                FROM users
-                WHERE identity_subject = %s OR id::text = %s
-                """,
-                (identity.subject, identity.subject),
-            ).fetchone()
-            if user_row is None:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Caller is not registered",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-
-            user_id, user_subject, role_name = user_row
-            if role_name != identity.role:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Caller does not hold this role",
-                )
+            caller = access.require_caller(
+                connection,
+                identity,
+                role="provider",
+                denied="Only provider-office callers may submit requests",
+            )
 
             errors, failure_codes = validation.submission_rejections(
                 connection,
-                user_id=user_id,
+                user_id=caller.user_id,
                 office_id=request.office_id,
                 patient_id=request.patient_id,
                 service_date=request.service_date,
@@ -156,7 +135,7 @@ def submit_request(
             if errors:
                 reference = record_rejected_submission(
                     connection,
-                    actor=user_subject,
+                    actor=caller.subject,
                     office_id=request.office_id,
                     patient_id=request.patient_id,
                     failure_codes=failure_codes,
@@ -220,7 +199,7 @@ def submit_request(
 
             record_submitted_request(
                 connection,
-                actor=user_subject,
+                actor=caller.subject,
                 request_id=request_id,
                 office_id=request.office_id,
                 patient_id=request.patient_id,

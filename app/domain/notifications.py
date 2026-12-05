@@ -27,6 +27,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from app.db import connect
+from app.domain.review import RequestDetail
 
 logger = logging.getLogger(__name__)
 
@@ -93,27 +94,26 @@ class DeliveryOutcome:
     error: str | None = None
 
 
-def decision_event(
-    request_row: tuple[Any, ...], procedure_rows: list[tuple[Any, ...]]
-) -> DecisionEvent:
-    """Build the event from the detail rows :func:`review.decide_request` returns."""
+def decision_event(detail: RequestDetail) -> DecisionEvent:
+    """Build the event from the request :func:`review.decide_request` returned."""
     procedures = tuple(
         DecidedProcedure(
-            id=row[0],
-            code=row[1],
-            units=row[2],
-            decision=row[3],
-            denial_reason=row[4],
+            id=procedure.id,
+            code=procedure.code,
+            units=procedure.units,
+            decision=procedure.decision,
+            denial_reason=procedure.denial_reason,
         )
-        for row in procedure_rows
+        for procedure in detail.procedures
     )
     return DecisionEvent(
-        request_id=request_row[0],
-        office_id=request_row[1],
-        patient_id=request_row[2],
-        diagnosis_code=request_row[4],
-        service_date=request_row[5],
-        decided_at=max(row[5] for row in procedure_rows),
+        request_id=detail.id,
+        office_id=detail.office_id,
+        patient_id=detail.patient_id,
+        diagnosis_code=detail.diagnosis_code,
+        service_date=detail.service_date,
+        # Every procedure is decided by the time a decision event is built.
+        decided_at=max(procedure.decided_at for procedure in detail.procedures),
         procedures=procedures,
     )
 

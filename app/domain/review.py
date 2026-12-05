@@ -4,14 +4,68 @@ A reviewer may pick up an unassigned request unless they treat the patient.
 Once claimed, the request stays with that reviewer until they decide it or an
 admin reassigns it; reviewers cannot release it themselves. A decision covers
 every procedure at once and is final.
+
+These functions return :class:`RequestDetail` rather than raw rows. A field
+added to the detail query is then one dataclass field away, instead of a
+positional index that three route modules and the webhook builder each have to
+re-count.
 """
 
-from typing import Any
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
 
 import psycopg
 from fastapi import HTTPException, status
+from psycopg.rows import dict_row
 
 from app.domain.audit import set_audit_context
+
+
+@dataclass(frozen=True)
+class ProcedureDetail:
+    """One procedure line, as every detail response returns it."""
+
+    id: int
+    code: str
+    units: int
+    decision: str | None
+    denial_reason: str | None
+    decided_at: datetime | None
+
+
+@dataclass(frozen=True)
+class RequestDetail:
+    """A request, as every surface returns it.
+
+    Field names match the response models in ``app/requests``,
+    ``app/reviewer`` and ``app/admin``, so one mapping serves all three.
+    """
+
+    id: int
+    office_id: int
+    patient_id: int
+    status: str
+    diagnosis_code: str
+    service_date: date
+    clinical_note: str | None
+    submitted_at: datetime
+    assigned_reviewer_id: int | None
+    procedures: tuple[ProcedureDetail, ...]
+
+
+@dataclass(frozen=True)
+class QueueEntry:
+    """The part of a pending request the queue lists."""
+
+    id: int
+    office_id: int
+    patient_id: int
+    diagnosis_code: str
+    service_date: date
+    submitted_at: datetime
+
 
 QUEUE_QUERY = """
     SELECT
@@ -48,6 +102,15 @@ DETAIL_QUERY = """
     WHERE r.id = %s
 """
 
+# The column names here are ProcedureDetail's field names, so a row converts
+# with ProcedureDetail(**row) and a rename fails loudly instead of shifting.
+PROCEDURE_DETAIL_QUERY = """
+    SELECT id, code, units, decision, denial_reason, decided_at
+    FROM request_procedures
+    WHERE request_id = %s
+    ORDER BY id
+"""
+
 
 def reviewer_id_for_user(connection: psycopg.Connection, *, user_id: int) -> int:
     """Map a reviewer login to the reviewer profile it decides as."""
@@ -67,9 +130,23 @@ def reviewer_id_for_user(connection: psycopg.Connection, *, user_id: int) -> int
 
 def queue_for_reviewer(
     connection: psycopg.Connection, *, reviewer_id: int
-) -> list[tuple[Any, ...]]:
+) -> list[QueueEntry]:
     """New requests, oldest first, excluding patients this reviewer treats."""
-    return connection.execute(QUEUE_QUERY, (reviewer_id,)).fetchall()
+    with connection.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(QUEUE_QUERY, (reviewer_id,))
+        rows = cursor.fetchall()
+
+    return [
+        QueueEntry(
+            id=row["id"],
+            office_id=row["office_id"],
+            patient_id=row["patient_id"],
+            diagnosis_code=row["diagnosis_icd10"],
+            service_date=row["date_of_service"],
+            submitted_at=row["submitted_at"],
+        )
+        for row in rows
+    ]
 
 
 def reviewer_treats_patient(
@@ -92,7 +169,7 @@ def claim_request(
     reviewer_id: int,
     actor: str,
     request_id: int,
-) -> tuple[tuple[Any, ...], list[tuple[Any, ...]]]:
+) -> RequestDetail:
     """Claim one request for this reviewer; repeat claims are idempotent."""
     row = connection.execute(
         """
@@ -182,7 +259,7 @@ def decide_request(
     actor: str,
     request_id: int,
     decisions: list[tuple[int, str, str | None]],
-) -> tuple[tuple[Any, ...], list[tuple[Any, ...]]]:
+) -> RequestDetail:
     """Approve or deny every procedure in one final decision."""
     row = connection.execute(
         """
@@ -236,17 +313,18 @@ def decide_request(
             ),
         )
 
-    procedure_rows = connection.execute(
-        """
-        SELECT id, code, units
-        FROM request_procedures
-        WHERE request_id = %s
-        ORDER BY id
-        FOR UPDATE
-        """,
-        (request_id,),
-    ).fetchall()
-    existing_ids = {row[0] for row in procedure_rows}
+    with connection.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            """
+            SELECT id, code, units
+            FROM request_procedures
+            WHERE request_id = %s
+            ORDER BY id
+            FOR UPDATE
+            """,
+            (request_id,),
+        )
+        existing_ids = {procedure["id"] for procedure in cursor.fetchall()}
 
     decision_by_id: dict[int, tuple[str, str | None, int]] = {}
     errors: list[dict[str, str]] = []
@@ -356,7 +434,7 @@ def reassign_request(
     actor: str,
     request_id: int,
     reviewer_id: int,
-) -> tuple[tuple[Any, ...], list[tuple[Any, ...]]]:
+) -> RequestDetail:
     """Admin handoff; records from/to/status and when via the audit trigger."""
     row = connection.execute(
         """
@@ -423,25 +501,26 @@ def reassign_request(
     return _detail(connection, request_id)
 
 
-def request_detail(
-    connection: psycopg.Connection, request_id: int
-) -> tuple[tuple[Any, ...], list[tuple[Any, ...]]]:
-    return _detail(connection, request_id)
+def _detail(connection: psycopg.Connection, request_id: int) -> RequestDetail:
+    """Read one request and its procedures back in response shape."""
+    with connection.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(DETAIL_QUERY, (request_id,))
+        request_row = cursor.fetchone()
+        if request_row is None:
+            raise RuntimeError("request detail query returned no row")
 
+        cursor.execute(PROCEDURE_DETAIL_QUERY, (request_id,))
+        procedure_rows = cursor.fetchall()
 
-def _detail(
-    connection: psycopg.Connection, request_id: int
-) -> tuple[tuple[Any, ...], list[tuple[Any, ...]]]:
-    request_row = connection.execute(DETAIL_QUERY, (request_id,)).fetchone()
-    if request_row is None:
-        raise RuntimeError("request detail query returned no row")
-    procedure_rows = connection.execute(
-        """
-        SELECT id, code, units, decision, denial_reason, decided_at
-        FROM request_procedures
-        WHERE request_id = %s
-        ORDER BY id
-        """,
-        (request_id,),
-    ).fetchall()
-    return request_row, procedure_rows
+    return RequestDetail(
+        id=request_row["id"],
+        office_id=request_row["office_id"],
+        patient_id=request_row["patient_id"],
+        status=request_row["status"],
+        diagnosis_code=request_row["diagnosis_icd10"],
+        service_date=request_row["date_of_service"],
+        clinical_note=request_row["clinical_note"],
+        submitted_at=request_row["submitted_at"],
+        assigned_reviewer_id=request_row["assigned_reviewer_id"],
+        procedures=tuple(ProcedureDetail(**row) for row in procedure_rows),
+    )
