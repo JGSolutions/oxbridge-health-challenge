@@ -23,15 +23,15 @@ def test_demo_seed_has_covered_members_and_practice_links():
     with psycopg.connect("dbname=health_approval") as connection:
         rows = connection.execute(
             """
-            SELECT members.member_number,
+            SELECT patients.member_number,
                    count(DISTINCT member_coverages.id),
                    count(DISTINCT member_practice_links.id)
-            FROM members
-            LEFT JOIN member_coverages ON member_coverages.member_id = members.id
-            LEFT JOIN member_practice_links ON member_practice_links.member_id = members.id
-            WHERE members.member_number LIKE 'DEMO-M-%'
-            GROUP BY members.member_number
-            ORDER BY members.member_number
+            FROM patients
+            LEFT JOIN member_coverages ON member_coverages.member_id = patients.id
+            LEFT JOIN member_practice_links ON member_practice_links.member_id = patients.id
+            WHERE patients.member_number LIKE 'DEMO-M-%'
+            GROUP BY patients.member_number
+            ORDER BY patients.member_number
             """
         ).fetchall()
 
@@ -51,8 +51,8 @@ def test_demo_physician_is_both_reviewer_and_treating_provider():
             JOIN providers ON providers.actor_id = reviewers.actor_id
             JOIN member_provider_relationships
               ON member_provider_relationships.provider_id = providers.id
-            JOIN members ON members.id = member_provider_relationships.member_id
-            WHERE members.member_number = 'DEMO-M-001'
+            JOIN patients ON patients.id = member_provider_relationships.member_id
+            WHERE patients.member_number = 'DEMO-M-001'
               AND reviewers.active
             """
         ).fetchone()[0]

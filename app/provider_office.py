@@ -245,7 +245,7 @@ def _member_rejections(
     failure_codes: list[str] = []
 
     member_row = connection.execute(
-        "SELECT id FROM members WHERE member_number = %s",
+        "SELECT id FROM patients WHERE member_number = %s",
         (request.member_number,),
     ).fetchone()
     if member_row is None:
@@ -536,7 +536,7 @@ def submit_authorization_request(
 
             member_id = _require_row(
                 connection.execute(
-                    "SELECT id FROM members WHERE member_number = %s",
+                    "SELECT id FROM patients WHERE member_number = %s",
                     (request.member_number,),
                 ).fetchone(),
                 "member lookup",
@@ -568,7 +568,7 @@ SUBMITTED_REQUESTS_QUERY = """
         rp.procedure_code,
         rp.units
     FROM authorization_requests ar
-    JOIN members m ON m.id = ar.member_id
+    JOIN patients m ON m.id = ar.member_id
     LEFT JOIN request_procedures rp ON rp.authorization_request_id = ar.id
     WHERE ar.practice_id IN (
         SELECT practice_id

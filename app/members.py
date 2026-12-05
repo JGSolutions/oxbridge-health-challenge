@@ -51,7 +51,7 @@ MEMBER_REQUESTS_QUERY = """
         pd.outcome,
         pd.decided_at
     FROM authorization_requests ar
-    JOIN members m ON m.id = ar.member_id
+    JOIN patients m ON m.id = ar.member_id
     JOIN request_procedures rp ON rp.authorization_request_id = ar.id
     LEFT JOIN procedure_decisions pd ON pd.request_procedure_id = rp.id
     WHERE m.actor_id = %s
@@ -61,7 +61,7 @@ MEMBER_REQUESTS_QUERY = """
 
 def _member_id_for_actor(connection: psycopg.Connection, actor_id: UUID) -> UUID:
     row = connection.execute(
-        "SELECT id FROM members WHERE actor_id = %s", (actor_id,)
+        "SELECT id FROM patients WHERE actor_id = %s", (actor_id,)
     ).fetchone()
     if row is None:
         raise HTTPException(

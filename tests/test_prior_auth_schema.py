@@ -4,7 +4,7 @@ import psycopg
 def test_prior_authorization_schema_contains_core_tables():
     expected_tables = {
         "actors",
-        "members",
+        "patients",
         "practices",
         "practice_memberships",
         "member_practice_links",

@@ -66,12 +66,11 @@ Service dates are judged on the **practice's** calendar day, not the server's (`
 
 ## Database schema
 
-The schema is three files, applied in order to an empty database:
+The schema is two files, applied in order to an empty database:
 
 ```sh
 psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/001_schema.sql
 psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/002_seed_demo_data.sql
-psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/003_grant_app_privileges.sql
 ```
 
 To rebuild from scratch:
@@ -83,11 +82,10 @@ createdb health_approval
 
 - `001_schema.sql` — the whole current schema: actors and the member/practice/provider/reviewer records they point at, coverage and care relationships, authorization requests and procedure lines, review assignment history, request-level and procedure-level decisions, audit events, submission-attempt metadata, constraints and indexes.
 - `002_seed_demo_data.sql` — repeatable, synthetic local data for three members, two practices with their time zones, two providers, two reviewers, coverage, practice memberships, patient portal logins, and patient–practice/provider links. The seeded physician is also a reviewer and treats `DEMO-M-001`, the conflict-of-interest test case. These records are not real patient or provider data.
-- `003_grant_app_privileges.sql` — least-privilege grants for the runtime role.
 
-The schema separates *actors* (logins, one per identity subject) from the people they represent: a member's portal login is `members.actor_id`, a clinician's is `providers.actor_id`, a reviewer's is `reviewers.actor_id`, and office staff act through `practice_memberships`. One person can hold several of these at once — the seeded physician is both a treating provider and a reviewer.
+The schema separates *actors* (logins, one per identity subject) from the people they represent: a member's portal login is `patients.actor_id`, a clinician's is `providers.actor_id`, a reviewer's is `reviewers.actor_id`, and office staff act through `practice_memberships`. One person can hold several of these at once — the seeded physician is both a treating provider and a reviewer.
 
-An earlier append-only history (`001`–`009`) was consolidated into these three once the edits had settled: it began with a starter `users` table that a later migration dropped, and carried four successive alterations to the same tables. The consolidated files are the current shape, not a replay of the edits; the database they build was verified identical to the one the old migrations produced.
+An earlier append-only history (`001`–`009`) was consolidated into these two once the edits had settled: it began with a starter `users` table that a later migration dropped, and carried four successive alterations to the same tables. The consolidated files are the current shape, not a replay of the edits; the database they build was verified identical to the one the old migrations produced.
 
 Schema assumptions to confirm with UM:
 
@@ -99,7 +97,7 @@ Schema assumptions to confirm with UM:
 
 ## Database credentials and connection
 
-The app connects as the least-privilege PostgreSQL role `health_approval_app` over localhost with SCRAM password authentication. Its generated DSN is stored in `.env` (ignored by Git, file mode `600`); do not commit or share it. For AWS, keep this secret in Secrets Manager instead.
+The app connects to the local `health_approval` database as your own PostgreSQL role over the Unix socket, using peer authentication, so no database password is involved. The DSN is stored in `.env` (ignored by Git): `DATABASE_DSN=dbname=health_approval`. Point it at another server if you ever need to.
 
 ```sh
 .venv/bin/python connect_db.py
