@@ -11,7 +11,7 @@ from typing import Any
 import psycopg
 from fastapi import HTTPException, status
 
-from app.domain.audit import record_review_claimed, record_review_decided
+from app.domain.audit import set_audit_context
 
 QUEUE_QUERY = """
     SELECT
@@ -145,6 +145,7 @@ def claim_request(
             detail="This request is not waiting in the queue.",
         )
 
+    set_audit_context(connection, actor=actor, action="review.claimed")
     updated = connection.execute(
         """
         UPDATE requests
@@ -157,9 +158,6 @@ def claim_request(
     if updated is None:
         raise RuntimeError("claim update returned no row")
 
-    record_review_claimed(
-        connection, actor=actor, request_id=request_id, reviewer_id=reviewer_id
-    )
     return _detail(connection, request_id)
 
 
@@ -309,6 +307,7 @@ def decide_request(
     if errors:
         raise _decision_rejection(errors)
 
+    set_audit_context(connection, actor=actor)
     normalised = [
         (
             procedure_id,
@@ -348,13 +347,85 @@ def decide_request(
     if finalised is None:
         raise RuntimeError("request decision update returned no row")
 
-    record_review_decided(
-        connection,
-        actor=actor,
-        request_id=request_id,
-        reviewer_id=reviewer_id,
-        decisions=normalised,
-    )
+    return _detail(connection, request_id)
+
+
+def reassign_request(
+    connection: psycopg.Connection,
+    *,
+    actor: str,
+    request_id: int,
+    reviewer_id: int,
+) -> tuple[tuple[Any, ...], list[tuple[Any, ...]]]:
+    """Admin handoff; records from/to/status and when via the audit trigger."""
+    row = connection.execute(
+        """
+        SELECT patient_id, status, assigned_reviewer_id
+        FROM requests
+        WHERE id = %s
+        FOR UPDATE
+        """,
+        (request_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Request not found.",
+        )
+
+    patient_id, request_status, current_reviewer_id = row
+
+    if request_status == "DECIDED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This request is already decided; decisions are final.",
+        )
+
+    if current_reviewer_id == reviewer_id:
+        return _detail(connection, request_id)
+
+    target = connection.execute(
+        "SELECT id FROM reviewers WHERE id = %s", (reviewer_id,)
+    ).fetchone()
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Reviewer {reviewer_id} does not exist; choose an existing "
+                "reviewer."
+            ),
+        )
+
+    if reviewer_treats_patient(
+        connection, reviewer_id=reviewer_id, patient_id=patient_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "That reviewer treats this patient and must not review their "
+                "request; assign someone else."
+            ),
+        )
+
+    set_audit_context(connection, actor=actor, action="review.reassigned")
+    updated = connection.execute(
+        """
+        UPDATE requests
+        SET assigned_reviewer_id = %s, status = 'IN_REVIEW'
+        WHERE id = %s
+        RETURNING id
+        """,
+        (reviewer_id, request_id),
+    ).fetchone()
+    if updated is None:
+        raise RuntimeError("admin reassignment update returned no row")
+
+    return _detail(connection, request_id)
+
+
+def request_detail(
+    connection: psycopg.Connection, request_id: int
+) -> tuple[tuple[Any, ...], list[tuple[Any, ...]]]:
     return _detail(connection, request_id)
 
 

@@ -118,3 +118,199 @@ $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER audit_no_change BEFORE UPDATE OR DELETE ON audit_events
 FOR EACH ROW EXECUTE FUNCTION audit_is_append_only();
+
+-- A request with a decision is final, and deleting a request would erase the
+-- trail an auditor follows from audit_events back to its current state.
+CREATE FUNCTION requests_are_final() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'requests cannot be deleted; the audit trail must remain';
+    END IF;
+
+    IF OLD.status = 'DECIDED' THEN
+        RAISE EXCEPTION 'a decided request is final';
+    END IF;
+
+    IF NEW.assigned_reviewer_id IS DISTINCT FROM OLD.assigned_reviewer_id THEN
+        IF coalesce(current_setting('app.actor', true), '') = '' THEN
+            RAISE EXCEPTION 'app.actor is required to change the assigned reviewer';
+        END IF;
+    END IF;
+
+    IF NEW.status = 'DECIDED' THEN
+        IF NEW.assigned_reviewer_id IS NULL THEN
+            RAISE EXCEPTION 'a request cannot be decided without an assigned reviewer';
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM request_procedures WHERE request_id = NEW.id
+        ) THEN
+            RAISE EXCEPTION 'a request cannot be decided without procedures';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM request_procedures
+            WHERE request_id = NEW.id
+              AND (decision IS NULL OR decided_by IS NULL OR decided_at IS NULL)
+        ) THEN
+            RAISE EXCEPTION 'every procedure must be decided before the request is decided';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM request_procedures
+            WHERE request_id = NEW.id
+              AND decided_by IS DISTINCT FROM NEW.assigned_reviewer_id
+        ) THEN
+            RAISE EXCEPTION 'every procedure must be decided by the assigned reviewer';
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER requests_are_final
+BEFORE UPDATE OR DELETE ON requests
+FOR EACH ROW EXECUTE FUNCTION requests_are_final();
+
+-- A procedure decision is final, and changing it requires an identified actor.
+CREATE FUNCTION procedure_decisions_are_final() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.decision IS NOT NULL
+           AND coalesce(current_setting('app.actor', true), '') = '' THEN
+            RAISE EXCEPTION 'app.actor is required to decide a procedure';
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.decision IS NOT NULL THEN
+            RAISE EXCEPTION 'decided procedures are final';
+        END IF;
+        RETURN OLD;
+    END IF;
+
+    IF OLD.decision IS NOT NULL THEN
+        RAISE EXCEPTION 'decided procedures are final';
+    END IF;
+
+    IF NEW.decision IS NOT NULL
+       AND coalesce(current_setting('app.actor', true), '') = '' THEN
+        RAISE EXCEPTION 'app.actor is required to decide a procedure';
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER procedure_decisions_are_final
+BEFORE INSERT OR UPDATE OR DELETE ON request_procedures
+FOR EACH ROW EXECUTE FUNCTION procedure_decisions_are_final();
+
+-- At commit, a submitted procedure must have a request.submitted audit row.
+-- The application records it after inserting all procedures, in the same
+-- transaction; a direct INSERT that skips the audit fails here.
+CREATE FUNCTION procedure_submissions_have_audit() RETURNS trigger AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM audit_events
+        WHERE request_id = NEW.request_id
+          AND action = 'request.submitted'
+    ) THEN
+        RAISE EXCEPTION 'a request procedure needs a request.submitted audit event';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE CONSTRAINT TRIGGER procedure_submissions_have_audit
+AFTER INSERT ON request_procedures
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION procedure_submissions_have_audit();
+
+-- At commit, a decided procedure must have a review.decided audit row. The
+-- request status trigger writes it after all procedure rows are updated.
+CREATE FUNCTION procedure_decisions_have_audit() RETURNS trigger AS $$
+BEGIN
+    IF NEW.decision IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM audit_events
+        WHERE request_id = NEW.request_id
+          AND action = 'review.decided'
+          AND at >= transaction_timestamp()
+    ) THEN
+        RAISE EXCEPTION 'a procedure decision needs a review.decided audit event in the same transaction';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE CONSTRAINT TRIGGER procedure_decisions_have_audit
+AFTER INSERT OR UPDATE ON request_procedures
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION procedure_decisions_have_audit();
+
+-- Assignment and decision changes write their own audit rows. The application
+-- sets app.actor (the identity subject) and app.audit_action (review.claimed or
+-- review.reassigned) in the same transaction; a direct change without them
+-- fails, so an approved request cannot lose its approver.
+CREATE FUNCTION audit_request_change() RETURNS trigger AS $$
+DECLARE
+    actor TEXT := nullif(current_setting('app.actor', true), '');
+    action TEXT := nullif(current_setting('app.audit_action', true), '');
+    procedure_rows JSONB;
+BEGIN
+    IF NEW.assigned_reviewer_id IS DISTINCT FROM OLD.assigned_reviewer_id THEN
+        IF actor IS NULL OR action IS NULL THEN
+            RAISE EXCEPTION 'app.actor and app.audit_action are required for reviewer assignment changes';
+        END IF;
+        INSERT INTO audit_events (actor, action, request_id, detail)
+        VALUES (
+            actor,
+            action,
+            NEW.id,
+            jsonb_build_object(
+                'reviewer_id', NEW.assigned_reviewer_id,
+                'from_reviewer_id', OLD.assigned_reviewer_id,
+                'to_reviewer_id', NEW.assigned_reviewer_id,
+                'previous_status', OLD.status,
+                'status', NEW.status
+            )
+        );
+    END IF;
+
+    IF NEW.status = 'DECIDED' AND OLD.status IS DISTINCT FROM 'DECIDED' THEN
+        IF actor IS NULL THEN
+            RAISE EXCEPTION 'app.actor is required to decide a request';
+        END IF;
+
+        SELECT jsonb_agg(
+            jsonb_build_object(
+                'id', id,
+                'decision', decision,
+                'reason', denial_reason
+            )
+            ORDER BY id
+        )
+        INTO procedure_rows
+        FROM request_procedures
+        WHERE request_id = NEW.id;
+
+        INSERT INTO audit_events (actor, action, request_id, detail)
+        VALUES (
+            actor,
+            'review.decided',
+            NEW.id,
+            jsonb_build_object(
+                'reviewer_id', NEW.assigned_reviewer_id,
+                'procedures', procedure_rows,
+                'previous_status', OLD.status,
+                'status', NEW.status
+            )
+        );
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER audit_request_change
+AFTER UPDATE ON requests
+FOR EACH ROW EXECUTE FUNCTION audit_request_change();
