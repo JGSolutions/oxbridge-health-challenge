@@ -77,8 +77,10 @@ Keep `.env` out of Git. To use a different server, change the DSN.
 
 Leave it running. Open `http://127.0.0.1:8000/docs` — interactive OpenAPI docs, and
 the easiest way to try every endpoint. There is no "list all requests" endpoint:
-`/authorization-requests` is POST-only, and the only read endpoint is the reviewer
-queue.
+`POST /authorization-requests` submits, `GET /authorization-requests` shows a
+provider office only its own offices' requests (with `?office_id=` to narrow to
+one), `/member/requests` shows a member only their own, and `/reviewer/queue`
+shows a reviewer only new requests.
 
 Requests need a demo bearer token in the form `<identity_subject>|<role>`, where
 the role is one of `provider`, `member`, `reviewer`, `admin`, for example:
@@ -88,7 +90,23 @@ curl http://127.0.0.1:8000/healthz
 
 curl http://127.0.0.1:8000/reviewer/queue \
   -H 'Authorization: Bearer demo:reviewer:taylor|reviewer'
+
+curl http://127.0.0.1:8000/member/requests \
+  -H 'Authorization: Bearer demo:member:alex|member'
 ```
+
+A member sees their own requests and, for each procedure, whether it was
+approved or denied. The clinical note and the reviewers' denial reasons stay
+internal, so they are not part of that response at all.
+
+```sh
+curl 'http://127.0.0.1:8000/authorization-requests' \
+  -H 'Authorization: Bearer demo:office:submitter|provider'
+```
+
+An office sees every request submitted for the offices linked to its login,
+newest first, and the detail endpoint normally includes `denial_reason` and
+`decided_at` on each procedure, so a denial says what to fix.
 
 This token is an unsigned local testing stub, not real authentication.
 
@@ -139,8 +157,7 @@ The workflow was specified: an office submits a request, a reviewer claims it, d
 - **Reviewers pull from a queue; nothing is auto-assigned.** No routing by speciality or load. Once claimed, a request stays with that reviewer until they decide it or an admin reassigns it, and reviewers cannot release it. Claiming again as the same reviewer is idempotent; anyone else gets `409`.
 - **A reviewer who treats the patient is excluded, not just warned.** The request never appears in that reviewer's queue, and claiming, deciding or being reassigned it is refused. The demo data carries one such conflict (Morgan treats Alex) so the rule has a case to fail on.
 - **Decisions are all-or-nothing and final.** One call decides every procedure; a missing, duplicated or foreign procedure id rejects the whole submission with every problem listed. There is no second reviewer, no peer review and no amendment — a decided request cannot be changed by anyone, including an admin.
-- **Only the two surfaces with real work in them.** Submission and review. Members have accounts and a scope table in the schema, and admins can reassign, but the member portal waits for a later pass rather than shipping half-built.
-- **One error envelope everywhere.** `{message, errors: [{field, code, message}]}`, carrying every problem at once so an office can fix the whole submission in one attempt instead of one issue per round trip. Business rejections also return a `reference` that support can look up in the audit trail. `403` is reserved for role or office scope; `422` is for anything the office can correct and resubmit.
+- **Only the surfaces with real work in them.** Submission and review came first; members had accounts and a scope table in the schema from the start but no endpoints. The member read surface is now the third, and it is read-only: a member can see their own requests and the decision on each procedure, and cannot submit, change or cancel anything. The office read surface closes the loop on submission: an office that could POST a request had no way to see the outcome, so it now reads back the requests of every office its login is linked to, and unlike a member it is told the denial reason, because that is what it has to fix.- **One error envelope everywhere.** `{message, errors: [{field, code, message}]}`, carrying every problem at once so an office can fix the whole submission in one attempt instead of one issue per round trip. Business rejections also return a `reference` that support can look up in the audit trail. `403` is reserved for role or office scope; `422` is for anything the office can correct and resubmit.
 
 ### Technical decisions
 
@@ -149,7 +166,7 @@ The workflow was specified: an office submits a request, a reviewer claims it, d
 - **One container image, no build step, all configuration from the environment.** That is what keeps ECS Fargate a reversible choice: the same image runs under `docker run`. `deploy/aws.md` holds the target, the runbook and the gaps to close before real patient data.
 - **A local auth stub that cannot be deployed by accident.** The unsigned token is fine on a laptop and unacceptable in production, so the app refuses to start with `APP_ENV=production`.
 
-The gaps I know about — real JWT verification, an outbox for webhooks, a lockfile, pagination on the queue, and the member surface — are listed in `deploy/aws.md` and at the end of this file rather than hidden.
+The gaps I know about — real JWT verification, an outbox for webhooks, a lockfile, pagination on the queue and on the member list — are listed in `deploy/aws.md` and at the end of this file rather than hidden.
 
 ## How the code is laid out
 
@@ -166,9 +183,12 @@ app/
     access.py          who is calling, and may they use this surface
     validation.py      submission rules, and the error envelope they share
     review.py          queue, claim, reassign, decide, and the detail records
+    member.py          a member's own requests, without the internal fields
+    offices.py         an office's own requests, with the denial reasons
     audit.py           the append-only trail every rule writes to
     notifications.py   the office webhook, after the decision is committed
-  requests/routes.py   provider offices: submit
+  requests/routes.py   provider offices: submit, and read their own back
+  member/routes.py     members: their own requests and their decisions
   reviewer/routes.py   reviewers: queue, claim, decide
   admin/routes.py      admins: reassign
 ```
@@ -209,7 +229,7 @@ It is long because the rules are dense: every rejection, its field, its stable c
 
 `build/` was tracked in git — a `pip install -e .` artefact holding a second copy of every module. Two copies of `review.py` drift, and the stale one is the one somebody greps first. It is removed and ignored now; `.venv/`, `__pycache__/` and `.env` were already.
 
-At the moment the suite has 82 tests. They are integration tests against a real disposable database (`tests/conftest.py` drops and rebuilds it per session), because most of these rules are enforced by SQL and by triggers, not only by Python. The database triggers have their own direct-SQL tests, so a rule cannot be relaxed in Python while the trigger still holds.
+At the moment the suite has 86 tests. They are integration tests against a real disposable database (`tests/conftest.py` drops and rebuilds it per session).
 
 ## How I used AI
 

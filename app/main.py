@@ -1,8 +1,9 @@
 """FastAPI application for the Health Approval project.
 
 Each caller group has its own surface: provider offices submit requests in
-:mod:`app.requests.routes`; member, reviewer, and admin surfaces plug in the
-same way as their roadmaps start.
+:mod:`app.requests.routes`, members read their own in
+:mod:`app.member.routes`, reviewers work from
+:mod:`app.reviewer.routes`, and admins reassign in :mod:`app.admin.routes`.
 """
 
 from contextlib import asynccontextmanager
@@ -16,6 +17,7 @@ from app import db
 from app.admin.routes import router as admin_router
 from app.config import IS_PRODUCTION
 from app.domain.validation import validation_detail
+from app.member.routes import router as member_router
 from app.requests.routes import router as requests_router
 from app.reviewer.routes import router as reviewer_router
 
@@ -41,6 +43,7 @@ app = FastAPI(
 )
 
 app.include_router(requests_router)
+app.include_router(member_router)
 app.include_router(reviewer_router)
 app.include_router(admin_router)
 

@@ -1,13 +1,16 @@
-"""Request submission surface: provider offices submitting requests.
+"""Provider-office surface: submitting requests, and reading them back.
 
 A request covers one or more procedures (CPT or HCPCS, each with units), an
 ICD-10 diagnosis, the planned service date, and an optional clinical note.
+Submission is write-only from the office's side, so the same surface also
+serves the office's own requests read back, including why a procedure was
+denied.
 """
 
 from datetime import date, datetime
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -19,7 +22,7 @@ from pydantic import (
 
 from app.auth import Identity, get_identity
 from app.db import connect
-from app.domain import access, validation
+from app.domain import access, offices, validation
 from app.domain.audit import record_rejected_submission, record_submitted_request
 
 router = APIRouter(tags=["authorization requests"])
@@ -97,6 +100,53 @@ class SubmissionResponse(BaseModel):
     diagnosis_code: str
     submitted_at: datetime
     procedures: list[ProcedureResponse]
+
+
+class OfficeProcedureResponse(BaseModel):
+    """A procedure line, with the decision and the reason behind it.
+
+    The office submitted the request, so it is told why a procedure was denied:
+    that is what it needs in order to correct and resubmit.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    code: str
+    units: int
+    decision: str | None
+    denial_reason: str | None
+    decided_at: datetime | None
+
+
+class OfficeRequestResponse(BaseModel):
+    """One of the caller's offices' requests, as the office may see it."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    office_id: int
+    patient_id: int
+    status: str
+    diagnosis_code: str
+    service_date: date
+    clinical_note: str | None
+    submitted_at: datetime
+    procedures: list[OfficeProcedureResponse]
+
+
+def _office_caller(
+    connection: psycopg.Connection, identity: Identity
+) -> access.Caller:
+    """Resolve the caller and confirm their login is scoped to an office."""
+    caller = access.require_caller(
+        connection,
+        identity,
+        role="provider",
+        denied="Only provider-office callers may see their office's requests",
+    )
+    offices.require_office_link(connection, user_id=caller.user_id)
+    return caller
 
 
 @router.post(
@@ -216,6 +266,58 @@ def submit_request(
                 submitted_at=submitted_at,
                 procedures=procedures,
             )
+    except psycopg.OperationalError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable",
+        ) from exc
+
+
+@router.get("/authorization-requests", response_model=list[OfficeRequestResponse])
+def list_office_requests(
+    office_id: int | None = Query(default=None, ge=1),
+    identity: Identity = Depends(get_identity),
+) -> list[OfficeRequestResponse]:
+    """Return the requests of every office linked to the caller, newest first.
+
+    ``office_id`` narrows the list to one of those offices. An office the
+    caller is not linked to answers 404 rather than revealing whether it has
+    requests.
+    """
+    try:
+        with connect() as connection:
+            caller = _office_caller(connection, identity)
+            return [
+                OfficeRequestResponse.model_validate(entry)
+                for entry in offices.requests_for_offices(
+                    connection, user_id=caller.user_id, office_id=office_id
+                )
+            ]
+    except psycopg.OperationalError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable",
+        ) from exc
+
+
+@router.get(
+    "/authorization-requests/{request_id}",
+    response_model=OfficeRequestResponse,
+)
+def get_office_request(
+    request_id: int,
+    identity: Identity = Depends(get_identity),
+) -> OfficeRequestResponse:
+    """Read one request submitted by one of the caller's offices."""
+    try:
+        with connect() as connection:
+            caller = _office_caller(connection, identity)
+            detail = offices.request_for_office(
+                connection,
+                user_id=caller.user_id,
+                request_id=request_id,
+            )
+            return OfficeRequestResponse.model_validate(detail)
     except psycopg.OperationalError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
