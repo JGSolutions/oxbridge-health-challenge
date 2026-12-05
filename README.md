@@ -76,11 +76,14 @@ Keep `.env` out of Git. To use a different server, change the DSN.
 ```
 
 Leave it running. Open `http://127.0.0.1:8000/docs` — interactive OpenAPI docs, and
-the easiest way to try every endpoint. There is no "list all requests" endpoint:
-`POST /authorization-requests` submits, `GET /authorization-requests` shows a
-provider office only its own offices' requests (with `?office_id=` to narrow to
-one), `/member/requests` shows a member only their own, and `/reviewer/queue`
-shows a reviewer only new requests.
+the easiest way to try every endpoint. `POST /authorization-requests` submits,
+`GET /authorization-requests` shows a provider office only its own offices'
+requests (with `?office_id=` to narrow to one), `/member/requests` shows a member
+only their own, `/reviewer/queue` shows a reviewer only new requests, and
+`/admin/requests` shows an admin every request (narrowed with `?status=`,
+`?office_id=` or `?reviewer_id=`). `GET /admin/requests/{id}` reads one in full
+and `GET /admin/reviewers` lists each reviewer with the patients they treat, so
+an admin can pick someone who will not be refused as a conflict of interest.
 
 Requests need a demo bearer token in the form `<identity_subject>|<role>`, where
 the role is one of `provider`, `member`, `reviewer`, `admin`, for example:
@@ -183,6 +186,7 @@ app/
     access.py          who is calling, and may they use this surface
     validation.py      submission rules, and the error envelope they share
     review.py          queue, claim, reassign, decide, and the detail records
+    admin.py           every request for an admin, and the reviewer directory
     member.py          a member's own requests, without the internal fields
     offices.py         an office's own requests, with the denial reasons
     audit.py           the append-only trail every rule writes to
@@ -190,7 +194,7 @@ app/
   requests/routes.py   provider offices: submit, and read their own back
   member/routes.py     members: their own requests and their decisions
   reviewer/routes.py   reviewers: queue, claim, decide
-  admin/routes.py      admins: reassign
+  admin/routes.py      admins: list, read, reassign, reviewer directory
 ```
 
 The split is by who is calling, not by table. A surface is one package; the rules it shares with other surfaces live in `domain/` and know nothing about routers. `auth.py` only turns a bearer token into a subject and a role, checking the role against the four names the service defines. It deliberately does not look anything up in the database: keeping token parsing and account lookup separate is what lets real JWT verification replace the stub without touching every endpoint.
@@ -229,7 +233,7 @@ It is long because the rules are dense: every rejection, its field, its stable c
 
 `build/` was tracked in git — a `pip install -e .` artefact holding a second copy of every module. Two copies of `review.py` drift, and the stale one is the one somebody greps first. It is removed and ignored now; `.venv/`, `__pycache__/` and `.env` were already.
 
-At the moment the suite has 86 tests. They are integration tests against a real disposable database (`tests/conftest.py` drops and rebuilds it per session).
+At the moment the suite has 95 tests. They are integration tests against a real disposable database (`tests/conftest.py` drops and rebuilds it per session).
 
 ## How I used AI
 
