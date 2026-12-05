@@ -1,108 +1,84 @@
--- Synthetic local/demo data only; do not use as real member/provider information.
--- Safe to re-run: natural keys make each insert/update idempotent.
+-- Synthetic local/demo data only; not real patient, provider, or reviewer information.
+-- Matches the simplified schema in 001_schema.sql.
+-- Safe to re-run: a row is inserted only when an equivalent one is absent.
 BEGIN;
 
-INSERT INTO actors (identity_subject, display_name)
-VALUES
-    ('demo:office:submitter', 'Demo Office Submitter'),
-    ('demo:reviewer:physician', 'Demo Physician Reviewer'),
-    ('demo:reviewer:nurse', 'Demo Nurse Reviewer'),
-    ('demo:member:alex', 'Alex Example'),
-    ('demo:member:casey', 'Casey Sample')
-ON CONFLICT (identity_subject) DO UPDATE
-SET display_name = EXCLUDED.display_name;
+-- Offices carry the time zone their calendar day is judged in.
+INSERT INTO offices (name, time_zone)
+SELECT v.name, v.time_zone
+FROM (VALUES
+    ('Demo Northeast Office', 'America/New_York'),
+    ('Demo Pacific Office',    'Pacific/Honolulu')
+) AS v(name, time_zone)
+WHERE NOT EXISTS (SELECT 1 FROM offices o WHERE o.name = v.name);
 
-INSERT INTO practices (name, organization_npi, time_zone)
-VALUES
-    ('Demo Northeast Practice', '1111111112', 'America/New_York'),
-    ('Demo Pacific Practice', '2222222228', 'Pacific/Honolulu')
-ON CONFLICT (organization_npi) DO UPDATE
-SET name = EXCLUDED.name,
-    time_zone = EXCLUDED.time_zone;
+-- Synthetic patients. The schema stores a single display name per patient.
+INSERT INTO patients (name)
+SELECT v.name
+FROM (VALUES
+    ('Alex Example'),
+    ('Casey Sample'),
+    ('Jordan Demo'),
+    ('Riley Test'),
+    ('Sam Placeholder'),
+    ('Dana Mock')
+) AS v(name)
+WHERE NOT EXISTS (SELECT 1 FROM patients p WHERE p.name = v.name);
 
--- DEMO-M-003 has no portal login: a patient record does not need one.
-INSERT INTO members (member_number, first_name, last_name, date_of_birth, actor_id)
-VALUES
-    ('DEMO-M-001', 'Alex', 'Example', DATE '1990-01-15', (SELECT id FROM actors WHERE identity_subject = 'demo:member:alex')),
-    ('DEMO-M-002', 'Casey', 'Sample', DATE '1985-06-20', (SELECT id FROM actors WHERE identity_subject = 'demo:member:casey')),
-    ('DEMO-M-003', 'Jordan', 'Demo', DATE '2001-11-03', NULL)
-ON CONFLICT (member_number) DO UPDATE
-SET first_name = EXCLUDED.first_name,
-    last_name = EXCLUDED.last_name,
-    date_of_birth = EXCLUDED.date_of_birth,
-    actor_id = EXCLUDED.actor_id;
+-- Which patients belong to which office.
+INSERT INTO office_patients (office_id, patient_id)
+SELECT o.id, p.id
+FROM (VALUES
+    ('Demo Northeast Office', 'Alex Example'),
+    ('Demo Northeast Office', 'Casey Sample'),
+    ('Demo Northeast Office', 'Jordan Demo'),
+    ('Demo Pacific Office',   'Riley Test'),
+    ('Demo Pacific Office',   'Sam Placeholder'),
+    ('Demo Pacific Office',   'Dana Mock')
+) AS v(office_name, patient_name)
+JOIN offices o ON o.name = v.office_name
+JOIN patients p ON p.name = v.patient_name
+ON CONFLICT DO NOTHING;
 
-INSERT INTO providers (actor_id, national_provider_id, first_name, last_name)
-VALUES
-    (
-        (SELECT id FROM actors WHERE identity_subject = 'demo:reviewer:physician'),
-        '1999999992',
-        'Morgan',
-        'Physician'
-    ),
-    (NULL, '1888888884', 'Taylor', 'Clinician')
-ON CONFLICT (national_provider_id) DO UPDATE
-SET actor_id = EXCLUDED.actor_id,
-    first_name = EXCLUDED.first_name,
-    last_name = EXCLUDED.last_name;
+-- Coverage spans: one still open, one expiring this year, one already expired,
+-- and one that has not started yet, so date-based rules have each case to test.
+INSERT INTO coverage (patient_id, start_date, end_date)
+SELECT p.id, v.start_date, v.end_date
+FROM (VALUES
+    ('Alex Example',    DATE '2020-01-01', NULL::date),
+    ('Casey Sample',    DATE '2024-01-01', DATE '2026-12-31'),
+    ('Jordan Demo',     DATE '2023-01-01', DATE '2025-12-31'),
+    ('Riley Test',      DATE '2027-01-01', NULL::date),
+    ('Sam Placeholder', DATE '2020-01-01', NULL::date),
+    ('Dana Mock',       DATE '2022-06-01', NULL::date)
+) AS v(patient_name, start_date, end_date)
+JOIN patients p ON p.name = v.patient_name
+WHERE NOT EXISTS (
+    SELECT 1 FROM coverage c
+    WHERE c.patient_id = p.id AND c.start_date = v.start_date
+);
 
-INSERT INTO reviewers (actor_id, specialty, active)
-VALUES
-    ((SELECT id FROM actors WHERE identity_subject = 'demo:reviewer:physician'), 'Family Medicine', TRUE),
-    ((SELECT id FROM actors WHERE identity_subject = 'demo:reviewer:nurse'), 'Utilization Management', TRUE)
-ON CONFLICT (actor_id) DO UPDATE
-SET specialty = EXCLUDED.specialty,
-    active = EXCLUDED.active;
+-- Reviewers are the clinicians in this schema; there is no separate providers table.
+INSERT INTO reviewers (name)
+SELECT v.name
+FROM (VALUES
+    ('Morgan Physician'),
+    ('Taylor Clinician'),
+    ('Robin Nurse'),
+    ('Jamie Specialist')
+) AS v(name)
+WHERE NOT EXISTS (SELECT 1 FROM reviewers r WHERE r.name = v.name);
 
-INSERT INTO coverage_plans (plan_code, name)
-VALUES ('DEMO-PPO', 'Demo PPO Plan')
-ON CONFLICT (plan_code) DO UPDATE
-SET name = EXCLUDED.name;
-
-INSERT INTO practice_memberships (practice_id, actor_id, membership_role, active_from)
-VALUES
-    (
-        (SELECT id FROM practices WHERE organization_npi = '1111111112'),
-        (SELECT id FROM actors WHERE identity_subject = 'demo:office:submitter'),
-        'submitter',
-        DATE '2020-01-01'
-    )
-ON CONFLICT (practice_id, actor_id, active_from) DO UPDATE
-SET membership_role = EXCLUDED.membership_role,
-    active_to = NULL;
-
-INSERT INTO member_practice_links (member_id, practice_id, effective_from)
-VALUES
-    ((SELECT id FROM members WHERE member_number = 'DEMO-M-001'), (SELECT id FROM practices WHERE organization_npi = '1111111112'), DATE '2020-01-01'),
-    ((SELECT id FROM members WHERE member_number = 'DEMO-M-002'), (SELECT id FROM practices WHERE organization_npi = '2222222228'), DATE '2020-01-01'),
-    ((SELECT id FROM members WHERE member_number = 'DEMO-M-003'), (SELECT id FROM practices WHERE organization_npi = '1111111112'), DATE '2020-01-01')
-ON CONFLICT (member_id, practice_id, effective_from) DO UPDATE
-SET effective_to = NULL;
-
-INSERT INTO member_coverages (member_id, coverage_plan_id, coverage_number, effective_from, effective_to)
-VALUES
-    ((SELECT id FROM members WHERE member_number = 'DEMO-M-001'), (SELECT id FROM coverage_plans WHERE plan_code = 'DEMO-PPO'), 'DEMO-COV-001', DATE '2020-01-01', DATE '2035-12-31'),
-    ((SELECT id FROM members WHERE member_number = 'DEMO-M-002'), (SELECT id FROM coverage_plans WHERE plan_code = 'DEMO-PPO'), 'DEMO-COV-002', DATE '2020-01-01', DATE '2035-12-31'),
-    ((SELECT id FROM members WHERE member_number = 'DEMO-M-003'), (SELECT id FROM coverage_plans WHERE plan_code = 'DEMO-PPO'), 'DEMO-COV-003', DATE '2020-01-01', DATE '2035-12-31')
-ON CONFLICT (member_id, coverage_plan_id, effective_from) DO UPDATE
-SET coverage_number = EXCLUDED.coverage_number,
-    effective_to = EXCLUDED.effective_to;
-
--- The seeded physician is also a treating provider for DEMO-M-001, which is the
--- conflict-of-interest test case: same actor, reviewer profile, care relationship.
-INSERT INTO member_provider_relationships (member_id, provider_id, effective_from)
-VALUES
-    (
-        (SELECT id FROM members WHERE member_number = 'DEMO-M-001'),
-        (SELECT id FROM providers WHERE national_provider_id = '1999999992'),
-        DATE '2020-01-01'
-    ),
-    (
-        (SELECT id FROM members WHERE member_number = 'DEMO-M-002'),
-        (SELECT id FROM providers WHERE national_provider_id = '1888888884'),
-        DATE '2020-01-01'
-    )
-ON CONFLICT (member_id, provider_id, effective_from) DO UPDATE
-SET effective_to = NULL;
+-- Treating relationships: a reviewer must not decide a request for their own patient.
+-- Morgan reviews and treats Alex, which is the conflict-of-interest case.
+INSERT INTO reviewer_patients (reviewer_id, patient_id)
+SELECT r.id, p.id
+FROM (VALUES
+    ('Morgan Physician', 'Alex Example'),
+    ('Taylor Clinician', 'Casey Sample')
+) AS v(reviewer_name, patient_name)
+JOIN reviewers r ON r.name = v.reviewer_name
+JOIN patients p ON p.name = v.patient_name
+ON CONFLICT DO NOTHING;
 
 COMMIT;
