@@ -3,7 +3,7 @@
 from datetime import date, datetime
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -14,7 +14,7 @@ from pydantic import (
 
 from app.auth import Identity, get_identity
 from app.db import connect
-from app.domain import review
+from app.domain import notifications, review
 
 router = APIRouter(prefix="/reviewer", tags=["reviewer"])
 
@@ -213,9 +213,14 @@ def claim_request(
 def decide_request(
     request_id: int,
     decision: DecisionInput,
+    background_tasks: BackgroundTasks,
     identity: Identity = Depends(get_identity),
 ) -> DecidedRequest:
-    """Approve or deny every procedure in one final decision."""
+    """Approve or deny every procedure in one final decision.
+
+    The submitting office is told through its webhook after the response; the
+    decision itself is already committed by then and never depends on it.
+    """
     if identity.role != "reviewer":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -235,28 +240,34 @@ def decide_request(
                     for item in decision.procedures
                 ],
             )
-            return DecidedRequest(
-                id=request_row[0],
-                office_id=request_row[1],
-                patient_id=request_row[2],
-                status=request_row[3],
-                diagnosis_code=request_row[4],
-                service_date=request_row[5],
-                clinical_note=request_row[6],
-                submitted_at=request_row[7],
-                assigned_reviewer_id=request_row[8],
-                procedures=[
-                    DecidedProcedure(
-                        id=p[0],
-                        code=p[1],
-                        units=p[2],
-                        decision=p[3],
-                        denial_reason=p[4],
-                        decided_at=p[5],
-                    )
-                    for p in procedure_rows
-                ],
-            )
+        # The transaction is committed, so the decision is final: tell the
+        # submitting office even if its webhook is slow or down.
+        background_tasks.add_task(
+            notifications.notify_office,
+            notifications.decision_event(request_row, procedure_rows),
+        )
+        return DecidedRequest(
+            id=request_row[0],
+            office_id=request_row[1],
+            patient_id=request_row[2],
+            status=request_row[3],
+            diagnosis_code=request_row[4],
+            service_date=request_row[5],
+            clinical_note=request_row[6],
+            submitted_at=request_row[7],
+            assigned_reviewer_id=request_row[8],
+            procedures=[
+                DecidedProcedure(
+                    id=p[0],
+                    code=p[1],
+                    units=p[2],
+                    decision=p[3],
+                    denial_reason=p[4],
+                    decided_at=p[5],
+                )
+                for p in procedure_rows
+            ],
+        )
     except psycopg.OperationalError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

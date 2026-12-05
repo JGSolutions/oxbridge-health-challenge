@@ -21,7 +21,16 @@ CREATE TABLE users (
 CREATE TABLE offices (
   id BIGSERIAL PRIMARY KEY,
   name TEXT NOT NULL,
-  time_zone TEXT NOT NULL            -- e.g. 'America/New_York', 'Pacific/Honolulu'
+  time_zone TEXT NOT NULL,           -- e.g. 'America/New_York', 'Pacific/Honolulu'
+  -- Decision webhook: when a reviewer decides one of this office's requests,
+  -- the office is told at this URL. NULL means the office has not asked to be
+  -- notified, so nothing is sent; a secret is optional and signs deliveries.
+  webhook_url TEXT CHECK (
+    webhook_url IS NULL OR webhook_url ~ '^https?://[^[:space:]]+$'
+  ),
+  webhook_secret TEXT CHECK (
+    webhook_secret IS NULL OR webhook_url IS NOT NULL
+  )
 );
 
 -- Provider-office staff may act only for the offices listed here; a provider
