@@ -1,8 +1,9 @@
-"""Queue selection and claim rules for reviewers.
+"""Queue, claim, and final decision rules for reviewers.
 
 A reviewer may pick up an unassigned request unless they treat the patient.
 Once claimed, the request stays with that reviewer until they decide it or an
-admin reassigns it; reviewers cannot release it themselves.
+admin reassigns it; reviewers cannot release it themselves. A decision covers
+every procedure at once and is final.
 """
 
 from typing import Any
@@ -10,7 +11,7 @@ from typing import Any
 import psycopg
 from fastapi import HTTPException, status
 
-from app.domain.audit import record_review_claimed
+from app.domain.audit import record_review_claimed, record_review_decided
 
 QUEUE_QUERY = """
     SELECT
@@ -110,27 +111,13 @@ def claim_request(
 
     patient_id, request_status, assigned_reviewer_id = row
 
-    if assigned_reviewer_id == reviewer_id:
-        if request_status == "IN_REVIEW":
-            return _detail(connection, request_id)
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This request is already assigned to you and is no longer open.",
-        )
-
-    if assigned_reviewer_id is not None:
+    if assigned_reviewer_id is not None and assigned_reviewer_id != reviewer_id:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
                 "Another reviewer already picked this request up; it is theirs "
                 "until they decide or an admin reassigns it."
             ),
-        )
-
-    if request_status != "PENDING":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This request is not waiting in the queue.",
         )
 
     if reviewer_treats_patient(
@@ -142,6 +129,20 @@ def claim_request(
                 "You treat this patient and must not review their request; "
                 "another reviewer must decide it."
             ),
+        )
+
+    if assigned_reviewer_id == reviewer_id:
+        if request_status == "IN_REVIEW":
+            return _detail(connection, request_id)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This request is already assigned to you and is no longer open.",
+        )
+
+    if request_status != "PENDING":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This request is not waiting in the queue.",
         )
 
     updated = connection.execute(
@@ -162,6 +163,201 @@ def claim_request(
     return _detail(connection, request_id)
 
 
+def _decision_error(field: str, code: str, message: str) -> dict[str, str]:
+    return {"field": field, "code": code, "message": message}
+
+
+def _decision_rejection(errors: list[dict[str, str]]) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail={
+            "message": "Decide every procedure at once; correct the listed issues.",
+            "errors": errors,
+        },
+    )
+
+
+def decide_request(
+    connection: psycopg.Connection,
+    *,
+    reviewer_id: int,
+    actor: str,
+    request_id: int,
+    decisions: list[tuple[int, str, str | None]],
+) -> tuple[tuple[Any, ...], list[tuple[Any, ...]]]:
+    """Approve or deny every procedure in one final decision."""
+    row = connection.execute(
+        """
+        SELECT patient_id, status, assigned_reviewer_id
+        FROM requests
+        WHERE id = %s
+        FOR UPDATE
+        """,
+        (request_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Request not found.",
+        )
+
+    patient_id, request_status, assigned_reviewer_id = row
+
+    if request_status == "DECIDED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This request is already decided; decisions are final.",
+        )
+
+    if assigned_reviewer_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Claim this request before deciding it.",
+        )
+
+    if assigned_reviewer_id != reviewer_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the reviewer this request is assigned to may decide it.",
+        )
+
+    if request_status != "IN_REVIEW":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This request must be claimed before it can be decided.",
+        )
+
+    if reviewer_treats_patient(
+        connection, reviewer_id=reviewer_id, patient_id=patient_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "You treat this patient and must not decide their request; "
+                "another reviewer must decide it."
+            ),
+        )
+
+    procedure_rows = connection.execute(
+        """
+        SELECT id, code, units
+        FROM request_procedures
+        WHERE request_id = %s
+        ORDER BY id
+        FOR UPDATE
+        """,
+        (request_id,),
+    ).fetchall()
+    existing_ids = {row[0] for row in procedure_rows}
+
+    decision_by_id: dict[int, tuple[str, str | None, int]] = {}
+    errors: list[dict[str, str]] = []
+    for index, (procedure_id, decision, reason) in enumerate(decisions):
+        if procedure_id in decision_by_id:
+            errors.append(
+                _decision_error(
+                    f"procedures[{index}].procedure_id",
+                    "procedure_decided_twice",
+                    f"List procedure {procedure_id} only once; the whole "
+                    "request is decided at once.",
+                )
+            )
+            continue
+        decision_by_id[procedure_id] = (decision, reason, index)
+
+    for procedure_id in sorted(existing_ids - decision_by_id.keys()):
+        errors.append(
+            _decision_error(
+                "procedures",
+                "procedure_decision_missing",
+                f"Add a decision for procedure {procedure_id}; every "
+                "procedure must be decided in the same request.",
+            )
+        )
+
+    for procedure_id in sorted(decision_by_id.keys() - existing_ids):
+        _, _, index = decision_by_id[procedure_id]
+        errors.append(
+            _decision_error(
+                f"procedures[{index}].procedure_id",
+                "procedure_not_in_request",
+                f"Procedure {procedure_id} is not part of this request.",
+            )
+        )
+
+    for procedure_id, (decision, reason, index) in decision_by_id.items():
+        if procedure_id not in existing_ids:
+            continue
+        if decision not in {"APPROVED", "DENIED"}:
+            errors.append(
+                _decision_error(
+                    f"procedures[{index}].decision",
+                    "decision_not_supported",
+                    "Use APPROVED or DENIED for each procedure.",
+                )
+            )
+        elif decision == "DENIED" and not reason:
+            errors.append(
+                _decision_error(
+                    f"procedures[{index}].reason",
+                    "denial_reason_required",
+                    f"A denial for procedure {procedure_id} needs a reason "
+                    "so the office knows what to fix.",
+                )
+            )
+
+    if errors:
+        raise _decision_rejection(errors)
+
+    normalised = [
+        (
+            procedure_id,
+            decision,
+            reason if decision == "DENIED" else None,
+        )
+        for procedure_id, (decision, reason, _) in decision_by_id.items()
+    ]
+
+    for procedure_id, decision, reason in normalised:
+        updated = connection.execute(
+            """
+            UPDATE request_procedures
+            SET decision = %s,
+                denial_reason = %s,
+                decided_by = %s,
+                decided_at = now()
+            WHERE id = %s AND request_id = %s
+            RETURNING id
+            """,
+            (decision, reason, reviewer_id, procedure_id, request_id),
+        ).fetchone()
+        if updated is None:
+            raise RuntimeError("procedure decision update returned no row")
+
+    finalised = connection.execute(
+        """
+        UPDATE requests
+        SET status = 'DECIDED'
+        WHERE id = %s
+          AND status = 'IN_REVIEW'
+          AND assigned_reviewer_id = %s
+        RETURNING id
+        """,
+        (request_id, reviewer_id),
+    ).fetchone()
+    if finalised is None:
+        raise RuntimeError("request decision update returned no row")
+
+    record_review_decided(
+        connection,
+        actor=actor,
+        request_id=request_id,
+        reviewer_id=reviewer_id,
+        decisions=normalised,
+    )
+    return _detail(connection, request_id)
+
+
 def _detail(
     connection: psycopg.Connection, request_id: int
 ) -> tuple[tuple[Any, ...], list[tuple[Any, ...]]]:
@@ -170,7 +366,7 @@ def _detail(
         raise RuntimeError("request detail query returned no row")
     procedure_rows = connection.execute(
         """
-        SELECT id, code, units
+        SELECT id, code, units, decision, denial_reason, decided_at
         FROM request_procedures
         WHERE request_id = %s
         ORDER BY id

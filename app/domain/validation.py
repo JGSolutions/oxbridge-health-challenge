@@ -36,6 +36,9 @@ FIELD_HINTS = {
     "code_system": "Use CPT or HCPCS as the code system.",
     "units": "Send the number of units as a whole number between 1 and 30, such as 2.",
     "clinical_note": "Shorten the clinical note.",
+    "procedure_id": "Send the procedure ID from the request you claimed.",
+    "decision": "Use APPROVED or DENIED for each procedure.",
+    "reason": "A denial needs a reason so the office knows what to fix.",
 }
 
 

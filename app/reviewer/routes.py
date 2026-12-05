@@ -4,7 +4,13 @@ from datetime import date, datetime
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+)
 
 from app.auth import Identity, get_identity
 from app.db import connect
@@ -39,6 +45,64 @@ class ClaimedRequest(BaseModel):
     submitted_at: datetime
     assigned_reviewer_id: int
     procedures: list[ClaimedProcedure]
+
+
+class DecisionItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    procedure_id: int = Field(
+        validation_alias=AliasChoices("procedure_id", "id")
+    )
+    decision: str
+    reason: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("reason", "denial_reason"),
+    )
+
+    @field_validator("decision")
+    @classmethod
+    def decision_must_be_approve_or_deny(cls, value: str) -> str:
+        value = value.strip().upper()
+        if value in {"APPROVE", "APPROVED"}:
+            return "APPROVED"
+        if value in {"DENY", "DENIED"}:
+            return "DENIED"
+        raise ValueError("Use APPROVED or DENIED for each procedure.")
+
+    @field_validator("reason")
+    @classmethod
+    def reason_must_not_be_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+
+class DecisionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    procedures: list[DecisionItem] = Field(min_length=1)
+
+
+class DecidedProcedure(BaseModel):
+    id: int
+    code: str
+    units: int
+    decision: str
+    denial_reason: str | None
+    decided_at: datetime
+
+
+class DecidedRequest(BaseModel):
+    id: int
+    office_id: int
+    patient_id: int
+    status: str
+    diagnosis_code: str
+    service_date: date
+    clinical_note: str | None
+    submitted_at: datetime
+    assigned_reviewer_id: int
+    procedures: list[DecidedProcedure]
 
 
 def _reviewer_context(
@@ -135,6 +199,61 @@ def claim_request(
                 assigned_reviewer_id=request_row[8],
                 procedures=[
                     ClaimedProcedure(id=p[0], code=p[1], units=p[2])
+                    for p in procedure_rows
+                ],
+            )
+    except psycopg.OperationalError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable",
+        ) from exc
+
+
+@router.post("/requests/{request_id}/decision", response_model=DecidedRequest)
+def decide_request(
+    request_id: int,
+    decision: DecisionInput,
+    identity: Identity = Depends(get_identity),
+) -> DecidedRequest:
+    """Approve or deny every procedure in one final decision."""
+    if identity.role != "reviewer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only reviewer callers may decide requests",
+        )
+
+    try:
+        with connect() as connection:
+            reviewer_id, actor = _reviewer_context(connection, identity)
+            request_row, procedure_rows = review.decide_request(
+                connection,
+                reviewer_id=reviewer_id,
+                actor=actor,
+                request_id=request_id,
+                decisions=[
+                    (item.procedure_id, item.decision, item.reason)
+                    for item in decision.procedures
+                ],
+            )
+            return DecidedRequest(
+                id=request_row[0],
+                office_id=request_row[1],
+                patient_id=request_row[2],
+                status=request_row[3],
+                diagnosis_code=request_row[4],
+                service_date=request_row[5],
+                clinical_note=request_row[6],
+                submitted_at=request_row[7],
+                assigned_reviewer_id=request_row[8],
+                procedures=[
+                    DecidedProcedure(
+                        id=p[0],
+                        code=p[1],
+                        units=p[2],
+                        decision=p[3],
+                        denial_reason=p[4],
+                        decided_at=p[5],
+                    )
                     for p in procedure_rows
                 ],
             )

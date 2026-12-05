@@ -58,6 +58,40 @@ def record_review_claimed(
     )
 
 
+def record_review_decided(
+    connection: psycopg.Connection,
+    *,
+    actor: str,
+    request_id: int,
+    reviewer_id: int,
+    decisions: list[tuple[int, str, str | None]],
+) -> None:
+    """Record the one final decision for every procedure; the route commits it."""
+    connection.execute(
+        """
+        INSERT INTO audit_events (actor, action, request_id, detail)
+        VALUES (%s, 'review.decided', %s, %s)
+        """,
+        (
+            actor,
+            request_id,
+            Jsonb(
+                {
+                    "reviewer_id": reviewer_id,
+                    "procedures": [
+                        {
+                            "id": procedure_id,
+                            "decision": decision,
+                            "reason": reason,
+                        }
+                        for procedure_id, decision, reason in decisions
+                    ],
+                }
+            ),
+        ),
+    )
+
+
 def record_submitted_request(
     connection: psycopg.Connection,
     *,
