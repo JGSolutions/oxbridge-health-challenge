@@ -41,6 +41,23 @@ def record_rejected_submission(
     return reference
 
 
+def record_review_claimed(
+    connection: psycopg.Connection,
+    *,
+    actor: str,
+    request_id: int,
+    reviewer_id: int,
+) -> None:
+    """Record who picked the request up; the claim route commits it."""
+    connection.execute(
+        """
+        INSERT INTO audit_events (actor, action, request_id, detail)
+        VALUES (%s, 'review.claimed', %s, %s)
+        """,
+        (actor, request_id, Jsonb({"reviewer_id": reviewer_id})),
+    )
+
+
 def record_submitted_request(
     connection: psycopg.Connection,
     *,

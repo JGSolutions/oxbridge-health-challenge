@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 
 from app.domain.validation import validation_detail
 from app.requests.routes import router as requests_router
+from app.reviewer.routes import router as reviewer_router
 
 app = FastAPI(
     title="Health Approval API",
@@ -20,6 +21,7 @@ app = FastAPI(
 )
 
 app.include_router(requests_router)
+app.include_router(reviewer_router)
 
 
 @app.exception_handler(RequestValidationError)
