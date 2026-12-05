@@ -75,16 +75,19 @@ Keep `.env` out of Git. To use a different server, change the DSN.
 .venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Leave it running. Open:
+Leave it running. Open `http://127.0.0.1:8000/docs` — interactive OpenAPI docs, and
+the easiest way to try every endpoint. There is no "list all requests" endpoint:
+`/authorization-requests` is POST-only, and the only read endpoint is the reviewer
+queue.
 
-- `http://127.0.0.1:8000/docs` — interactive OpenAPI docs
-- `http://127.0.0.1:8000/authorization-requests` — list submitted requests
-
-Requests need a demo bearer token in the form `<identity_subject>|<role>`, for example:
+Requests need a demo bearer token in the form `<identity_subject>|<role>`, where
+the role is one of `provider`, `member`, `reviewer`, `admin`, for example:
 
 ```sh
-curl http://127.0.0.1:8000/authorization-requests \
-  -H 'Authorization: Bearer demo:office:submitter|provider_office'
+curl http://127.0.0.1:8000/healthz
+
+curl http://127.0.0.1:8000/reviewer/queue \
+  -H 'Authorization: Bearer demo:reviewer:taylor|reviewer'
 ```
 
 This token is an unsigned local testing stub, not real authentication.
@@ -101,4 +104,22 @@ psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/003_grant_app_privilege
 
 ```sh
 .venv/bin/python -m pytest -q
+```
+
+## Ready for AWS, not deployed
+
+This repository produces one container image that runs on ECS Fargate, App Runner
+or `docker run` without changes. `deploy/aws.md` has the runbook, the environment
+variables and the two known gaps to close before the first real deployment
+(authentication is still the local stub, and webhook delivery is process-local).
+
+```sh
+docker build -t health-approval .
+```
+
+The app also applies its own schema now, so a deployed task needs no `psql`:
+
+```sh
+.venv/bin/python -m app.migrate                       # schema only
+.venv/bin/python -m app.migrate --include-demo-data   # schema + demo rows
 ```
