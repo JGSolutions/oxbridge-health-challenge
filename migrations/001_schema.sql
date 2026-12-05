@@ -1,12 +1,47 @@
+CREATE TABLE roles (
+  name TEXT PRIMARY KEY             -- 'member','provider','reviewer','admin'
+);
+
+-- One row per caller login. identity_subject is the 'user ID' the identity
+-- service puts in the token; role_name is the group whose API surface they
+-- use. There is no password or session column: the token itself is the
+-- (local, fake) credential, and there is no signup or login endpoint.
+--
+-- New groups (auditors next) add a roles row and, if they need a data scope,
+-- a new scope table. The existing tables are not changed. Admins see
+-- everything and deliberately have no scope row.
+CREATE TABLE users (
+  id BIGSERIAL PRIMARY KEY,
+  identity_subject TEXT NOT NULL UNIQUE,
+  role_name TEXT NOT NULL REFERENCES roles(name),
+  display_name TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE offices (
   id BIGSERIAL PRIMARY KEY,
   name TEXT NOT NULL,
   time_zone TEXT NOT NULL            -- e.g. 'America/New_York', 'Pacific/Honolulu'
 );
 
+-- Provider-office staff may act only for the offices listed here; a provider
+-- user with no row here can submit for and see no office's requests.
+CREATE TABLE user_offices (
+  user_id BIGINT NOT NULL REFERENCES users(id),
+  office_id BIGINT NOT NULL REFERENCES offices(id),
+  PRIMARY KEY (user_id, office_id)
+);
+
 CREATE TABLE patients (
   id BIGSERIAL PRIMARY KEY,
   name TEXT NOT NULL
+);
+
+-- A member's portal login. One login per patient and one patient per login,
+-- so "my requests" is unambiguous. A patient without a login is still valid.
+CREATE TABLE user_patients (
+  user_id BIGINT PRIMARY KEY REFERENCES users(id),
+  patient_id BIGINT NOT NULL UNIQUE REFERENCES patients(id)
 );
 
 CREATE TABLE office_patients (       -- which patients belong to which office
@@ -25,6 +60,13 @@ CREATE TABLE coverage (
 CREATE TABLE reviewers (
   id BIGSERIAL PRIMARY KEY,
   name TEXT NOT NULL
+);
+
+-- A reviewer's login profile. The role gives access to the review surface;
+-- this row identifies which reviewer record the caller decides as.
+CREATE TABLE user_reviewers (
+  user_id BIGINT PRIMARY KEY REFERENCES users(id),
+  reviewer_id BIGINT NOT NULL UNIQUE REFERENCES reviewers(id)
 );
 
 CREATE TABLE reviewer_patients (     -- "this physician treats this patient"
