@@ -138,6 +138,8 @@ The workflow was specified: an office submits a request, a reviewer claims it, d
 - **CPT and HCPCS Level II only.** CPT is four digits plus a category character (`97110`); HCPCS is a letter plus four digits (`J9035`). Level I HCPCS is CPT, so the first pattern covers it. Codes are normalised to upper case.
 - **One ICD-10-CM diagnosis per request, format-checked only** (`M54.50`). No secondary diagnoses, no ICD-10-PCS, no diagnosis-to-procedure pairing.
 - **Units run from 1 to 30.** More than 30 units of one procedure is almost always a typo, so the API rejects it and tells the office to submit separate requests if the plan of care really needs more. The database only requires a positive number; the cap is a submission rule.
+- **Viewing patients coverage.** If an office wants to view the paitent's coverage how can they view it. A new endpoint can be created that pulls the details for the patient's coverage. Just in case they want to see if they the details before submitting.
+- **Update an existing request.** What if there was a request submitted with an error. How is it edited?
 
 ### Product decisions
 
@@ -212,12 +214,6 @@ The submission response is the exception: it is built field by field, because it
 ### `validation.py` is one long file on purpose
 
 It is long because the rules are dense: every rejection, its field, its stable code and its wording. Splitting it by code family would cut one submission's single answer into several modules, while what the office sees is one envelope listing everything at once. A rule that is hard to find is worse than a module that is long, and `FIELD_HINTS` keeps the per-field wording together.
-
-### Nothing generated is committed
-
-`build/` was tracked in git — a `pip install -e .` artefact holding a second copy of every module. Two copies of `review.py` drift, and the stale one is the one somebody greps first. It is removed and ignored now; `.venv/`, `__pycache__/` and `.env` were already.
-
-At the moment the suite has 95 tests. They are integration tests against a real disposable database (`tests/conftest.py` drops and rebuilds it per session).
 
 ## How I used AI
 
