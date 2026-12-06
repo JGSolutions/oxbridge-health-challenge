@@ -151,6 +151,7 @@ The workflow was specified: an office submits a request, a reviewer claims it, d
   - `POST /admin/requests/{id}/reassign` to that reviewer returns `422`, and the request keeps its current assignment.
 
   Another reviewer has to take the request; there is no self-review path. The demo data carries one such conflict (Morgan Physician treats Alex Example) so the rule has a case to fail on, and `GET /admin/reviewers` lists each reviewer's patients, which is where an admin sees why an assignment was refused.
+  
 - **Decisions are all-or-nothing and final.** One call decides every procedure; a missing, duplicated or foreign procedure id rejects the whole submission with every problem listed. There is no second reviewer, no peer review and no amendment — a decided request cannot be changed by anyone, including an admin.
 
 ### Technical decisions
@@ -190,12 +191,6 @@ app/
 
 The split is by who is calling, not by table. A surface is one package; the rules it shares with other surfaces live in `domain/` and know nothing about routers. `auth.py` only turns a bearer token into a subject and a role, checking the role against the four names the service defines. It deliberately does not look anything up in the database: keeping token parsing and account lookup separate is what lets real JWT verification replace the stub without touching every endpoint.
 
-### One caller gate, in `app/domain/access.py`
-
-Every endpoint needs the same two facts: which `users` row the token belongs to, and whether that row's stored role matches the surface being called. That used to be copied into each route module, so the next group the schema anticipates ("auditors next") would have meant a fourth copy of the same query. `require_caller()` now answers both, and each endpoint passes its own refusal message (`"Only reviewer callers may pick up requests"`) so the text still names the action that was refused rather than saying "forbidden".
-
-The function checks the token's role against the endpoint *and* against the stored role, so a token cannot promote an account. It takes a connection rather than opening one: the lookup belongs in the same transaction as the work it guards.
-
 ### Response models read the record directly
 
 Every read surface sets `model_config = ConfigDict(from_attributes=True)` and passes its domain record straight to Pydantic (`ClaimedRequest.model_validate(detail)`), so one dataclass backs both the SQL read and the JSON response.
@@ -222,4 +217,4 @@ My Python is not strong, so I did not try to build the service in one pass. I br
 
 Then I took the endpoints one at a time, each prompt carrying the requirement, the tables it touches, the fields it accepts, who may call it and how it should fail. I read every result against the requirement, ran it, and fixed what did not hold — the error envelope, the claim and reassign rules and the rejection paths all changed at least once that way. The migrations, the demo data and the tests were built the same way, in the same small steps.
 
-Wasn't sure about the identity and prompted it which provided me an interesting idea how to save the name with the role for example: demo:member:sam or demo:office:submitter. Each request it would take that identity and validate it.
+I wasn't sure how identity should work, so I prompted for ideas — which gave me a neat approach: store the name and role together in the token, for example demo:member:sam or demo:office:submitter. Every request carries that identity in the Bearer headers, and the app validates it before doing anything.
