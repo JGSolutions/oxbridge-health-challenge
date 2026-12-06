@@ -47,41 +47,22 @@ task, $15–30 for a `db.t4g.micro` (single-AZ, RDS), and $18 for an ALB.
 2. **RDS for PostgreSQL** in private subnets, not publicly accessible, storage
    encrypted with KMS, `rds.force_ssl=1` set. Note the endpoint.
 
-3. **Secrets Manager** for the connection string, as a full DSN:
+3. **Connection string.** The app reads `DATABASE_DSN` from the environment and
+   defaults to `dbname=health_approval`, so a local run needs no database
+   username or password for demo purposes. When deploying, point `DATABASE_DSN` at the connection
+   string your host provides; `sslmode=require` is not optional on RDS, which
+   rejects unencrypted connections once `force_ssl` is on.
 
-   ```
-   postgresql://health_approval_app:<password>@<endpoint>:5432/health_approval?sslmode=require
-   ```
-
-   `sslmode=require` is not optional: RDS rejects unencrypted connections once
-   `force_ssl` is on.
-
-4. **Create the runtime login, then apply the schema.** On a fresh instance the
-   grant migration fails until the login it grants to exists, so create it
-   first, as the RDS master user:
-
-   ```sh
-   psql -h <endpoint> -U <master> -d postgres -c \
-     "CREATE ROLE health_approval_app LOGIN PASSWORD '<password>';"
-   ```
-
-   Create the database as `health_approval`: `003_grant_app_privileges.sql`
-   names that database explicitly in its `GRANT CONNECT`.
-
-   Then apply the schema once, as a one-off ECS task using the same image with
-   its command overridden:
+4. **Apply the schema.** Create the `health_approval` database, then apply the
+   schema once, as a one-off ECS task using the same image with its command
+   overridden:
 
    ```
    python -m app.migrate
    ```
 
-   That runs `001_schema.sql` and `003_grant_app_privileges.sql`, recording each
-   in `schema_migrations` so a re-run is a no-op. Do **not** pass
-   `--include-demo-data`: that seed is for a laptop. Run it as the owner role,
-   because `001` creates triggers and functions.
-
-   The API then runs as `health_approval_app`, which does not own the tables and
-   so cannot rewrite its own audit trail.
+   That runs `001_schema.sql`, recording it in `schema_migrations` so a re-run is
+   a no-op. Do **not** pass `--include-demo-data`: that seed is for a laptop.
 
 5. **Task definition** essentials:
 
@@ -90,7 +71,7 @@ task, $15–30 for a `db.t4g.micro` (single-AZ, RDS), and $18 for an ALB.
    | Port | `8000` |
    | Command | image default (`uvicorn app.main:app --host 0.0.0.0 --port 8000`) |
    | `APP_ENV` | `production` — disables `/docs`, `/redoc`, `/openapi.json` |
-   | `DATABASE_DSN` | from Secrets Manager, injected as `secrets[].valueFrom` |
+   | `DATABASE_DSN` | the connection string above (defaults to `dbname=health_approval`) |
    | `DATABASE_POOL_MAX_SIZE` | `10` per task; tasks × this must stay under `max_connections` |
    | `DATABASE_CONNECT_TIMEOUT_SECONDS` | `10` (rides out a Multi-AZ failover) |
    | `stopTimeout` | `30`, so an in-flight webhook task can finish |
@@ -139,5 +120,5 @@ Every setting is read from the environment; nothing is read from a file
    client tools, only the tests do.
 5. **HIPAA floor**, if this ever carries real patient data: a signed BAA for
    each service used, CloudTrail and VPC flow logs enabled, log retention set
-   deliberately, no PHI in logs (current log lines carry ids only — keep it
-   that way), and Secrets Manager rotation for the database password.
+   deliberately, and no PHI in logs (current log lines carry ids only — keep it
+   that way).

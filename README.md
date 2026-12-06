@@ -75,15 +75,7 @@ Keep `.env` out of Git. To use a different server, change the DSN.
 .venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Leave it running. Open `http://127.0.0.1:8000/docs` — interactive OpenAPI docs, and
-the easiest way to try every endpoint. `POST /authorization-requests` submits,
-`GET /authorization-requests` shows a provider office only its own offices'
-requests (with `?office_id=` to narrow to one), `/member/requests` shows a member
-only their own, `/reviewer/queue` shows a reviewer only new requests, and
-`/admin/requests` shows an admin every request (narrowed with `?status=`,
-`?office_id=` or `?reviewer_id=`). `GET /admin/requests/{id}` reads one in full
-and `GET /admin/reviewers` lists each reviewer with the patients they treat, so
-an admin can pick someone who will not be refused as a conflict of interest.
+Leave it running. Open `http://127.0.0.1:8000/docs` — interactive OpenAPI docs
 
 Requests need a demo bearer token in the form `<identity_subject>|<role>`, where
 the role is one of `provider`, `member`, `reviewer`, `admin`, for example:
@@ -113,15 +105,7 @@ newest first, and the detail endpoint normally includes `denial_reason` and
 
 This token is an unsigned local testing stub, not real authentication.
 
-### Step 8 — (Optional) grant the runtime app role
-
-Only if the API runs as the separate `health_approval_app` login, apply the third migration as the database owner:
-
-```sh
-psql -v ON_ERROR_STOP=1 -d health_approval -f migrations/003_grant_app_privileges.sql
-```
-
-### Step 9 — Run the tests
+### Step 8 — Run the tests
 
 ```sh
 .venv/bin/python -m pytest -q
