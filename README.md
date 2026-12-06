@@ -138,15 +138,20 @@ The workflow was specified: an office submits a request, a reviewer claims it, d
 - **CPT and HCPCS Level II only.** CPT is four digits plus a category character (`97110`); HCPCS is a letter plus four digits (`J9035`). Level I HCPCS is CPT, so the first pattern covers it. Codes are normalised to upper case.
 - **One ICD-10-CM diagnosis per request, format-checked only** (`M54.50`). No secondary diagnoses, no ICD-10-PCS, no diagnosis-to-procedure pairing.
 - **Units run from 1 to 30.** More than 30 units of one procedure is almost always a typo, so the API rejects it and tells the office to submit separate requests if the plan of care really needs more. The database only requires a positive number; the cap is a submission rule.
-- **Viewing patients coverage.** If an office wants to view the paitent's coverage how can they view it. A new endpoint can be created that pulls the details for the patient's coverage. Just in case they want to see if they the details before submitting.
+- **Viewing patient's coverage.** If an office wants to view the paitent's coverage how can they view it. A new endpoint can be created that pulls the details for the patient's coverage. Just in case they want to see if they the details before submitting.
 - **Update an existing request.** What if there was a request submitted with an error. How is it edited?
 
 ### Product decisions
 
 - **Reviewers pull from a queue; nothing is auto-assigned.** No routing by speciality or load. Once claimed, a request stays with that reviewer until they decide it or an admin reassigns it, and reviewers cannot release it. Claiming again as the same reviewer is idempotent; anyone else gets `409`.
-- **A reviewer who treats the patient is excluded, not just warned.** The request never appears in that reviewer's queue, and claiming, deciding or being reassigned it is refused. The demo data carries one such conflict (Morgan treats Alex) so the rule has a case to fail on.
+- **A reviewer who treats the patient is excluded, not just warned.** "Treats" means a row in `reviewer_patients` linking that reviewer profile to that patient. The rule is enforced on every route into a request, with nothing to acknowledge and no way to override it:
+  - `GET /reviewer/queue` filters those requests out, so the reviewer never sees them — they are absent, not shown greyed out or flagged as a conflict.
+  - `POST /reviewer/requests/{id}/claim` returns `403` ("You treat this patient and must not review their request; another reviewer must decide it.").
+  - `POST /reviewer/requests/{id}/decision` returns `403` as well, and the check runs at decision time, not only at claim time, so a treating relationship added after a claim still blocks the decision.
+  - `POST /admin/requests/{id}/reassign` to that reviewer returns `422`, and the request keeps its current assignment.
+
+  Another reviewer has to take the request; there is no self-review path. The demo data carries one such conflict (Morgan Physician treats Alex Example) so the rule has a case to fail on, and `GET /admin/reviewers` lists each reviewer's patients, which is where an admin sees why an assignment was refused.
 - **Decisions are all-or-nothing and final.** One call decides every procedure; a missing, duplicated or foreign procedure id rejects the whole submission with every problem listed. There is no second reviewer, no peer review and no amendment — a decided request cannot be changed by anyone, including an admin.
-- **Only the surfaces with real work in them.** Submission and review came first; members had accounts and a scope table in the schema from the start but no endpoints. The member read surface is now the third, and it is read-only: a member can see their own requests and the decision on each procedure, and cannot submit, change or cancel anything. The office read surface closes the loop on submission: an office that could POST a request had no way to see the outcome, so it now reads back the requests of every office its login is linked to, and unlike a member it is told the denial reason, because that is what it has to fix.- **One error envelope everywhere.** `{message, errors: [{field, code, message}]}`, carrying every problem at once so an office can fix the whole submission in one attempt instead of one issue per round trip. Business rejections also return a `reference` that support can look up in the audit trail. `403` is reserved for role or office scope; `422` is for anything the office can correct and resubmit.
 
 ### Technical decisions
 
@@ -159,7 +164,7 @@ The gaps I know about — real JWT verification, an outbox for webhooks, a lockf
 
 ## How the code is laid out
 
-The rules here move — the utilisation-management side changes its mind, and roles and surfaces come and go with it. The layout exists so those changes stay small. Nothing below is architectural fashion: each shape is here because the obvious alternative cost more when something changed.
+The rules here move — the utilisation-management side changes its mind, and roles and surfaces come and go with it. The layout exists so those changes stay small.
 
 ```
 app/
@@ -191,21 +196,15 @@ Every endpoint needs the same two facts: which `users` row the token belongs to,
 
 The function checks the token's role against the endpoint *and* against the stored role, so a token cannot promote an account. It takes a connection rather than opening one: the lookup belongs in the same transaction as the work it guards.
 
-### A connection per endpoint, not a dependency
-
-Routes open their own connection with `with connect():`, which commits on success and rolls back on an exception. A FastAPI dependency could hand out the connection, but transaction control here is not one-block-per-request: a rejected submission writes its audit row and commits *before* the endpoint raises, and a decision commits before the webhook is queued. A dependency would have to model those early commits anyway, so it would hide more than it saved. If the surfaces grow past these three, this is the one mechanical change worth making — it is called out here so nobody has to rediscover the reasoning.
-
-### Detail rows are records, not tuples
-
-`review.py` returns `RequestDetail`, `ProcedureDetail` and `QueueEntry`, read through psycopg's `dict_row`. The column labels in `DETAIL_QUERY` are therefore the contract: `procedure_rows` becomes `ProcedureDetail(**row)`, and renaming a column fails loudly instead of quietly shifting a value one position. Before this, three route modules re-counted `request_row[4]`, and the webhook builder read index 5 as the service date and, in the same function, as the decision time of a procedure.
-
-The cost of a new field is now: migration column, one line in the query, one field on the record, one field on the response model. Nothing positional to re-count.
-
 ### Response models read the record directly
 
-The reviewer and admin response models use `ConfigDict(from_attributes=True)` and are built with `ClaimedRequest.model_validate(detail)`. Their field names are the API contract, and they match the record's field names on purpose, so one record serves both surfaces. A mismatch fails validation inside the endpoint — a loud 500 in development — rather than serialising a shifted value to an office. The admin model keeps `assigned_reviewer_id` optional, because an admin sees requests before anyone claims them.
+Every read surface sets `model_config = ConfigDict(from_attributes=True)` and passes its domain record straight to Pydantic (`ClaimedRequest.model_validate(detail)`), so one dataclass backs both the SQL read and the JSON response.
 
-The submission response is the exception: it is built field by field, because it is assembled from the rows an insert just returned rather than read back as a detail record. That is a deliberate asymmetry, not an oversight — writing it through a record first would mean a second read of a row the endpoint already has.
+- **Field names are the contract.** Records match their models by name, so a new field costs one migration column, one query line, one dataclass field and one model field — nothing positional to re-count, which is how the old row-index code went wrong.
+- **Mismatches fail loudly.** A disagreement raises a `ValidationError`, which FastAPI returns as a `500` naming the field, before a response is built.
+- **Two names are mapped once** in `review.py`: `diagnosis_icd10` is read as `diagnosis_code`, and `created_at` is aliased to `submitted_at`.
+- **Optional vs required.** `assigned_reviewer_id` is optional on the admin detail model (nobody may have claimed yet) and required on the reviewer's `ClaimedRequest`.
+- **One exception.** `SubmissionResponse` is built field by field from the `INSERT ... RETURNING` results, because there is no detail record yet and re-selecting the row would add a query for nothing.
 
 ### Domain modules raise the HTTP error themselves
 
@@ -219,8 +218,8 @@ It is long because the rules are dense: every rejection, its field, its stable c
 
 The requirements were clear on the business side but not on the medical side: I did not know what CPT, HCPCS Level II or ICD-10 codes were, or how they are written. So the first job was research. I used AI to explain the three code sets, establish their shapes — four digits plus a check character for CPT, a letter and four digits for HCPCS, a letter, a digit and up to four more characters (optionally after a decimal point) for ICD-10-CM — and confirm what a prior authorisation request would realistically carry. That research is what the validation in `app/domain/validation.py` rests on, and it is deliberately format-only: a licensed code set and a medical-policy engine are out of scope.
 
-My Python is not strong, so I did not try to build the service in one pass. I broke it into small, self-contained tasks, one per feature, and wrote down what each piece had to do before starting it. The tables came first: accounts and their offices, requests with their procedure and diagnosis lines, the review state, and the audit trail. I had AI review that schema as a second pair of eyes, then weighed what came back instead of applying all of it. The append-only and finality triggers and the requirement for an actor on decided rows stayed; other suggestions added machinery this exercise did not need, so I left them out.
+My Python is not strong, so I did not try to build the service in one pass. I broke it into small, self-contained tasks, one per feature, and wrote down what each piece had to do before starting it. The tables came first: users and their offices, requests with their procedure and diagnosis lines, the review state, and the audit trail. I had AI review that schema as a second pair of eyes, then weighed what came back instead of applying all of it. The append-only and finality triggers and the requirement for an actor on decided rows stayed; other suggestions added machinery this exercise did not need, so I left them out.
 
 Then I took the endpoints one at a time, each prompt carrying the requirement, the tables it touches, the fields it accepts, who may call it and how it should fail. I read every result against the requirement, ran it, and fixed what did not hold — the error envelope, the claim and reassign rules and the rejection paths all changed at least once that way. The migrations, the demo data and the tests were built the same way, in the same small steps.
 
-AI was a research and review aid, not a substitute for the decisions: the rules, the endpoints that exist, and the trade-offs recorded above.
+Wasn't sure about the identity and prompted it which provided me an interesting idea how to save the name with the role for example: demo:member:sam or demo:office:submitter. Each request it would take that identity and validate it.
